@@ -1,0 +1,302 @@
+#include "emberlite/q4_0.cuh"
+#include "emberlite/cuda_check.cuh"
+
+#include <cmath>
+#include <cstring>
+
+namespace emberlite {
+
+// =============================================================================
+// Host reference helpers
+// =============================================================================
+
+void quantize_row_q4_0_ref(const float* src, block_q4_0* dst, int k) {
+    const int nb = k / QK4_0;
+    for (int i = 0; i < nb; ++i) {
+        const float* blk = src + i * QK4_0;
+        float max_v = 0.0f;
+        float max_abs = 0.0f;
+        for (int j = 0; j < QK4_0; ++j) {
+            float v = blk[j];
+            float av = std::fabs(v);
+            if (av > max_abs) {
+                max_abs = av;
+                max_v = v;
+            }
+        }
+        const float d = max_v / -8.0f;
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+
+        dst[i].d = __float2half(d);
+        for (int j = 0; j < QK4_0 / 2; ++j) {
+            int xi0 = static_cast<int>(std::floor(blk[j] * id + 8.5f));
+            int xi1 = static_cast<int>(std::floor(blk[j + QK4_0 / 2] * id + 8.5f));
+            if (xi0 < 0) xi0 = 0;
+            if (xi0 > 15) xi0 = 15;
+            if (xi1 < 0) xi1 = 0;
+            if (xi1 > 15) xi1 = 15;
+            dst[i].qs[j] = static_cast<uint8_t>(xi0 | (xi1 << 4));
+        }
+    }
+}
+
+void dequant_row_q4_0_to_fp16_ref(const block_q4_0* src, half* dst, int k) {
+    const int nb = k / QK4_0;
+    for (int i = 0; i < nb; ++i) {
+        const float d = __half2float(src[i].d);
+        for (int j = 0; j < QK4_0 / 2; ++j) {
+            const uint8_t q = src[i].qs[j];
+            const float v0 = (static_cast<int>(q & 0x0F) - 8) * d;
+            const float v1 = (static_cast<int>(q >> 4) - 8) * d;
+            dst[i * QK4_0 + j] = __float2half(v0);
+            dst[i * QK4_0 + j + QK4_0 / 2] = __float2half(v1);
+        }
+    }
+}
+
+void gemv_q4_0_cpu_ref(const block_q4_0* W, const float* x, float* y, int M, int K) {
+    const int nb = K / QK4_0;
+    for (int row = 0; row < M; ++row) {
+        const block_q4_0* row_ptr = W + static_cast<size_t>(row) * nb;
+        double acc = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const float d = __half2float(row_ptr[b].d);
+            const float* xb = x + b * QK4_0;
+            float sum = 0.0f;
+            for (int j = 0; j < QK4_0 / 2; ++j) {
+                const uint8_t q = row_ptr[b].qs[j];
+                sum += static_cast<float>(static_cast<int>(q & 0x0F) - 8) * xb[j];
+                sum += static_cast<float>(static_cast<int>(q >> 4) - 8) * xb[j + QK4_0 / 2];
+            }
+            acc += static_cast<double>(d) * static_cast<double>(sum);
+        }
+        y[row] = static_cast<float>(acc);
+    }
+}
+
+// =============================================================================
+// Device helpers
+// =============================================================================
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_reduce_max(float val) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_down_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
+// Safely loads 4 bytes from a 2-byte-aligned address inside block_q4_0::qs.
+// Odd block indices sit at byte offset 18*b+2, which is NOT 4-byte aligned.
+__device__ __forceinline__ uint32_t load_u32_unaligned2(const uint8_t* ptr) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(ptr);
+    return static_cast<uint32_t>(p16[0]) | (static_cast<uint32_t>(p16[1]) << 16);
+}
+
+// =============================================================================
+// Kernel 1: Naive FP16 GEMV (1 thread per output row -> uncoalesced baseline)
+// =============================================================================
+
+__global__ void gemv_fp16_naive_kernel(const half* __restrict__ W,
+                                       const float* __restrict__ x,
+                                       float* __restrict__ y,
+                                       int M, int K) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M) return;
+    const half* row_ptr = W + static_cast<size_t>(row) * K;
+    float sum = 0.0f;
+    for (int col = 0; col < K; ++col) {
+        sum += __half2float(row_ptr[col]) * x[col];
+    }
+    y[row] = sum;
+}
+
+void launch_gemv_fp16_naive(const half* W, const float* x, float* y,
+                            int M, int K, cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    const int blocks = (M + kThreads - 1) / kThreads;
+    gemv_fp16_naive_kernel<<<blocks, kThreads, 0, stream>>>(W, x, y, M, K);
+}
+
+// =============================================================================
+// Kernel 2: Fused Q4_0 Warp-per-row GEMV (FP32 FMA + warp shuffle reduction)
+// =============================================================================
+
+template <int kWarpsPerBlock>
+__global__ void gemv_q4_0_warp_f32_kernel(const block_q4_0* __restrict__ W,
+                                          const float* __restrict__ x,
+                                          float* __restrict__ y,
+                                          int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (row >= M) return;
+
+    const block_q4_0* row_ptr = W + static_cast<size_t>(row) * nb;
+    float acc = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const block_q4_0 blk = row_ptr[b];
+        const float d = __half2float(blk.d);
+        const float* xb = x + b * QK4_0;
+        float sum = 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = blk.qs[j];
+            const float v0 = static_cast<float>(static_cast<int>(q & 0x0F) - 8);
+            const float v1 = static_cast<float>(static_cast<int>(q >> 4) - 8);
+            sum = fmaf(v0, xb[j], sum);
+            sum = fmaf(v1, xb[j + 16], sum);
+        }
+        acc = fmaf(d, sum, acc);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+void launch_gemv_q4_0_warp_f32(const block_q4_0* W, const float* x, float* y,
+                               int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    const int nb = K / QK4_0;
+    const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    gemv_q4_0_warp_f32_kernel<kWarpsPerBlock>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x, y, M, nb);
+}
+
+// =============================================================================
+// Kernel 3a: Quantize activation vector x (FP32) -> Q8_1 (36B/32 elements)
+// =============================================================================
+
+__global__ void quantize_x_q8_1_kernel(const float* __restrict__ x,
+                                       block_q8_1* __restrict__ x_q8,
+                                       int nb) {
+    const int blk_idx = blockIdx.x;
+    if (blk_idx >= nb) return;
+    const int lane = threadIdx.x;
+
+    const float v = x[blk_idx * QK8_1 + lane];
+    float max_abs = warp_reduce_max(fabsf(v));
+    // Broadcast block max from lane 0 to all lanes in the warp
+    max_abs = __shfl_sync(0xffffffffu, max_abs, 0);
+    const float d = max_abs / 127.0f;
+    const float id = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    const int sum_q = static_cast<int>(warp_reduce_sum(static_cast<float>(q)));
+
+    x_q8[blk_idx].qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) {
+        // ds.x = scale, ds.y = scale * sum(q) (used for O(1) -8 zero-point fixup)
+        x_q8[blk_idx].ds = __floats2half2_rn(d, d * static_cast<float>(sum_q));
+    }
+}
+
+void launch_quantize_x_q8_1(const float* x, block_q8_1* x_q8,
+                            int K, cudaStream_t stream) {
+    const int nb = K / QK8_1;
+    quantize_x_q8_1_kernel<<<nb, 32, 0, stream>>>(x, x_q8, nb);
+}
+
+// =============================================================================
+// Kernel 3b: Fused Q4_0 x Q8_1 Ampere __dp4a GEMV (2 rows/warp, uint16-safe)
+// =============================================================================
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void gemv_q4_0_q8_1_dp4a_kernel(const block_q4_0* __restrict__ W,
+                                           const block_q8_1* __restrict__ x_q8,
+                                           float* __restrict__ y,
+                                           int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    for (int b = lane; b < nb; b += 32) {
+        // block_q8_1 is 36 bytes -> 4-byte aligned, safe for int32 loads.
+        const block_q8_1 xb = x_q8[b];
+        const float2 ds_x = __half22float2(xb.ds);
+        const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+        const int32_t xq0 = xq[0];
+        const int32_t xq1 = xq[1];
+        const int32_t xq2 = xq[2];
+        const int32_t xq3 = xq[3];
+        const int32_t xq4 = xq[4];
+        const int32_t xq5 = xq[5];
+        const int32_t xq6 = xq[6];
+        const int32_t xq7 = xq[7];
+
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                const block_q4_0* wb = W + static_cast<size_t>(row) * nb + b;
+                const float d_w = __half2float(wb->d);
+
+                // Safe 2-byte aligned loads packed into 32-bit registers
+                const uint32_t q0 = load_u32_unaligned2(wb->qs + 0);
+                const uint32_t q1 = load_u32_unaligned2(wb->qs + 4);
+                const uint32_t q2 = load_u32_unaligned2(wb->qs + 8);
+                const uint32_t q3 = load_u32_unaligned2(wb->qs + 12);
+
+                // Low nibbles -> weights [0..15] (unsigned 0..15)
+                int dot = 0;
+                dot = __dp4a(static_cast<int>(q0 & 0x0F0F0F0Fu), xq0, dot);
+                dot = __dp4a(static_cast<int>(q1 & 0x0F0F0F0Fu), xq1, dot);
+                dot = __dp4a(static_cast<int>(q2 & 0x0F0F0F0Fu), xq2, dot);
+                dot = __dp4a(static_cast<int>(q3 & 0x0F0F0F0Fu), xq3, dot);
+
+                // High nibbles -> weights [16..31] (unsigned 0..15)
+                dot = __dp4a(static_cast<int>((q0 >> 4) & 0x0F0F0F0Fu), xq4, dot);
+                dot = __dp4a(static_cast<int>((q1 >> 4) & 0x0F0F0F0Fu), xq5, dot);
+                dot = __dp4a(static_cast<int>((q2 >> 4) & 0x0F0F0F0Fu), xq6, dot);
+                dot = __dp4a(static_cast<int>((q3 >> 4) & 0x0F0F0F0Fu), xq7, dot);
+
+                // Algebraic -8 zero-point correction in O(1):
+                // sum((u4 - 8) * q8) * d_w * d_x = d_w * (d_x * dot - 8 * (d_x * sum(q8)))
+                acc[r] = fmaf(d_w, fmaf(ds_x.x, static_cast<float>(dot), -8.0f * ds_x.y), acc[r]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) {
+            y[row0 + r] = val;
+        }
+    }
+}
+
+void launch_gemv_q4_0_q8_1_dp4a(const block_q4_0* W, const block_q8_1* x_q8,
+                                float* y, int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerWarp = 2;
+    const int nb = K / QK4_0;
+    const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+    const int blocks = (M + rows_per_block - 1) / rows_per_block;
+    gemv_q4_0_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
+}
+
+}  // namespace emberlite

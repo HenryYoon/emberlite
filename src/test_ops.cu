@@ -1,0 +1,211 @@
+#include "emberlite/cuda_check.cuh"
+#include "emberlite/ops.cuh"
+
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+using namespace emberlite;
+
+namespace {
+
+struct Metrics {
+    float max_abs_err = 0.0f;
+    double cosine_sim = 0.0;
+};
+
+Metrics compare(const std::vector<float>& ref, const std::vector<float>& got) {
+    Metrics m;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float diff = std::fabs(ref[i] - got[i]);
+        if (diff > m.max_abs_err) m.max_abs_err = diff;
+        dot += static_cast<double>(ref[i]) * static_cast<double>(got[i]);
+        na += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        nb += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+    }
+    m.cosine_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
+    return m;
+}
+
+template <typename Fn>
+float bench_us(Fn&& fn, cudaStream_t stream, int warmup = 20, int iters = 200) {
+    for (int i = 0; i < warmup; ++i) fn();
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    cudaEvent_t a, b;
+    CUDA_CHECK(cudaEventCreate(&a));
+    CUDA_CHECK(cudaEventCreate(&b));
+    CUDA_CHECK(cudaEventRecord(a, stream));
+    for (int i = 0; i < iters; ++i) fn();
+    CUDA_CHECK(cudaEventRecord(b, stream));
+    CUDA_CHECK(cudaEventSynchronize(b));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
+    CUDA_CHECK(cudaEventDestroy(a));
+    CUDA_CHECK(cudaEventDestroy(b));
+    return (ms * 1000.0f) / static_cast<float>(iters);
+}
+
+}  // namespace
+
+int main() {
+    const GpuInfo gpu = query_gpu_info(0);
+    std::printf("=== emberlite Phase 1 Ops Parity & Benchmark (sm_%d%d, %s) ===\n\n",
+                gpu.major, gpu.minor, gpu.name.c_str());
+
+    cudaStream_t stream{};
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    std::mt19937 rng(7);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    bool all_ok = true;
+
+    // 1. RMSNorm (dim = 5120, Qwen3-14B hidden size)
+    {
+        constexpr int dim = 5120;
+        std::vector<float> hx(dim), hw(dim), href(dim), hgot(dim);
+        for (float& v : hx) v = dist(rng);
+        for (float& v : hw) v = 1.0f + 0.1f * dist(rng);
+        rmsnorm_cpu_ref(hx.data(), hw.data(), href.data(), dim, 1e-6f);
+
+        float *dx, *dw, *dy;
+        CUDA_CHECK(cudaMalloc(&dx, dim * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dw, dim * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dy, dim * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), dim * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dw, hw.data(), dim * sizeof(float), cudaMemcpyHostToDevice));
+
+        const float us = bench_us([&]() {
+            launch_rmsnorm_f32(dx, dw, dy, dim, 1e-6f, stream);
+        }, stream);
+        CUDA_CHECK(cudaMemcpy(hgot.data(), dy, dim * sizeof(float), cudaMemcpyDeviceToHost));
+        Metrics m = compare(href, hgot);
+        const bool ok = (m.cosine_sim > 0.999999 && m.max_abs_err < 1e-4f);
+        all_ok &= ok;
+        std::printf("[OP] %-28s time=%6.1f us | max_err=%.6f | cos=%.7f | %s\n",
+                    "RMSNorm (dim=5120)", us, m.max_abs_err, m.cosine_sim, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(dx));
+        CUDA_CHECK(cudaFree(dw));
+        CUDA_CHECK(cudaFree(dy));
+    }
+
+    // 2. NeoX RoPE (40 Q heads, 8 KV heads, head_dim=128, pos=4096)
+    {
+        constexpr int n_heads = 40, n_kv = 8, hd = 128, pos = 4096;
+        std::vector<float> hq(n_heads * hd), hk(n_kv * hd);
+        for (float& v : hq) v = dist(rng);
+        for (float& v : hk) v = dist(rng);
+        std::vector<float> hq_ref = hq, hk_ref = hk;
+        rope_neox_cpu_ref(hq_ref.data(), hk_ref.data(), n_heads, n_kv, hd, pos, 1000000.0f);
+
+        float *dq, *dk;
+        CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dk, hk.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        launch_rope_neox_f32(dq, dk, n_heads, n_kv, hd, pos, 1000000.0f, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> hq_got(hq.size()), hk_got(hk.size());
+        CUDA_CHECK(cudaMemcpy(hq_got.data(), dq, hq.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hk_got.data(), dk, hk.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const float us = bench_us([&]() {
+            launch_rope_neox_f32(dq, dk, n_heads, n_kv, hd, pos, 1000000.0f, stream);
+        }, stream);
+        Metrics mq = compare(hq_ref, hq_got);
+        Metrics mk = compare(hk_ref, hk_got);
+        const float merr = std::fmax(mq.max_abs_err, mk.max_abs_err);
+        const double mcos = std::fmin(mq.cosine_sim, mk.cosine_sim);
+        const bool ok = (mcos > 0.999999 && merr < 1e-4f);
+        all_ok &= ok;
+        std::printf("[OP] %-28s time=%6.1f us | max_err=%.6f | cos=%.7f | %s\n",
+                    "RoPE NeoX (40Q/8KV, d=128)", us, merr, mcos, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(dq));
+        CUDA_CHECK(cudaFree(dk));
+    }
+
+    // 3. Fused SwiGLU (ffn_dim = 13824, Qwen3-14B)
+    {
+        constexpr int n = 13824;
+        std::vector<float> hg(n), hu(n), href(n), hgot(n);
+        for (float& v : hg) v = dist(rng);
+        for (float& v : hu) v = dist(rng);
+        swiglu_cpu_ref(hg.data(), hu.data(), href.data(), n);
+
+        float *dg, *du, *dout;
+        CUDA_CHECK(cudaMalloc(&dg, n * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&du, n * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dout, n * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dg, hg.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(du, hu.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+
+        const float us = bench_us([&]() {
+            launch_swiglu_f32(dg, du, dout, n, stream);
+        }, stream);
+        CUDA_CHECK(cudaMemcpy(hgot.data(), dout, n * sizeof(float), cudaMemcpyDeviceToHost));
+        Metrics m = compare(href, hgot);
+        const bool ok = (m.cosine_sim > 0.999999 && m.max_abs_err < 1e-4f);
+        all_ok &= ok;
+        std::printf("[OP] %-28s time=%6.1f us | max_err=%.6f | cos=%.7f | %s\n",
+                    "SwiGLU Fused (n=13824)", us, m.max_abs_err, m.cosine_sim, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(dg));
+        CUDA_CHECK(cudaFree(du));
+        CUDA_CHECK(cudaFree(dout));
+    }
+
+    // 4. GQA Decode Attention (40 Q heads, 8 KV heads, head_dim=128, FP16 KV)
+    for (int seq_len : {1024, 8192}) {
+        constexpr int n_heads = 40, n_kv = 8, hd = 128;
+        std::vector<float> hq(n_heads * hd), hgot(n_heads * hd);
+        for (float& v : hq) v = dist(rng);
+        const size_t kv_elems = static_cast<size_t>(seq_len) * n_kv * hd;
+        std::vector<half> hk(kv_elems), hv(kv_elems);
+        for (size_t i = 0; i < kv_elems; ++i) {
+            hk[i] = __float2half(dist(rng));
+            hv[i] = __float2half(dist(rng));
+        }
+
+        float *dq, *dout;
+        half *dk, *dv;
+        CUDA_CHECK(cudaMalloc(&dq, hq.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dout, hq.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dk, kv_elems * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&dv, kv_elems * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dk, hk.data(), kv_elems * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dv, hv.data(), kv_elems * sizeof(half), cudaMemcpyHostToDevice));
+
+        const float us = bench_us([&]() {
+            launch_gqa_decode_f16kv(dq, dk, dv, dout, n_heads, n_kv, hd, seq_len, stream);
+        }, stream);
+        CUDA_CHECK(cudaMemcpy(hgot.data(), dout, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const double kv_bytes = 2.0 * static_cast<double>(kv_elems) * sizeof(half);
+        const double bw = (kv_bytes / (us * 1.0e-6)) / 1.0e9;
+
+        if (seq_len == 1024) {
+            std::vector<float> href(n_heads * hd);
+            gqa_decode_cpu_ref(hq.data(), hk.data(), hv.data(), href.data(),
+                               n_heads, n_kv, hd, seq_len);
+            Metrics m = compare(href, hgot);
+            const bool ok = (m.cosine_sim > 0.99999 && m.max_abs_err < 1e-3f);
+            all_ok &= ok;
+            std::printf("[OP] GQA Decode (seq=%4d)       time=%6.1f us | BW=%6.1f GB/s | max_err=%.6f | cos=%.7f | %s\n",
+                        seq_len, us, bw, m.max_abs_err, m.cosine_sim, ok ? "PASS" : "FAIL");
+        } else {
+            std::printf("[OP] GQA Decode (seq=%4d)       time=%6.1f us | BW=%6.1f GB/s (%.1f%% peak)\n",
+                        seq_len, us, bw, 100.0 * bw / gpu.peak_bw_gbps);
+        }
+
+        CUDA_CHECK(cudaFree(dq));
+        CUDA_CHECK(cudaFree(dout));
+        CUDA_CHECK(cudaFree(dk));
+        CUDA_CHECK(cudaFree(dv));
+    }
+
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return all_ok ? 0 : 1;
+}
