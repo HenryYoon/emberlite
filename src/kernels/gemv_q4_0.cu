@@ -299,4 +299,206 @@ void launch_gemv_q4_0_q8_1_dp4a(const block_q4_0* W, const block_q8_1* x_q8,
         <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
 }
 
+// =============================================================================
+// Kernel 4: Coalesced FP16 / FP32 Warp-per-row GEMV
+// =============================================================================
+
+template <int kWarpsPerBlock>
+__global__ void gemv_fp16_warp_f32_kernel(const half* __restrict__ W,
+                                          const float* __restrict__ x,
+                                          float* __restrict__ y,
+                                          int M, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (row >= M) return;
+
+    const half* row_ptr = W + static_cast<size_t>(row) * K;
+    float acc = 0.0f;
+    for (int col = lane; col < K; col += 32) {
+        acc = fmaf(__half2float(row_ptr[col]), x[col], acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+void launch_gemv_fp16_warp_f32(const half* W, const float* x, float* y,
+                               int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    gemv_fp16_warp_f32_kernel<kWarpsPerBlock>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x, y, M, K);
+}
+
+template <int kWarpsPerBlock>
+__global__ void gemv_f32_warp_kernel(const float* __restrict__ W,
+                                     const float* __restrict__ x,
+                                     float* __restrict__ y,
+                                     int M, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (row >= M) return;
+
+    const float* row_ptr = W + static_cast<size_t>(row) * K;
+    float acc = 0.0f;
+    for (int col = lane; col < K; col += 32) {
+        acc = fmaf(row_ptr[col], x[col], acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+void launch_gemv_f32_warp(const float* W, const float* x, float* y,
+                          int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    gemv_f32_warp_kernel<kWarpsPerBlock>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x, y, M, K);
+}
+
+// =============================================================================
+// Kernel 5: Fused Q8_0 x Q8_1 Ampere __dp4a GEMV (2-byte aligned safe)
+// =============================================================================
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void gemv_q8_0_q8_1_dp4a_kernel(const block_q8_0* __restrict__ W,
+                                           const block_q8_1* __restrict__ x_q8,
+                                           float* __restrict__ y,
+                                           int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const block_q8_1 xb = x_q8[b];
+        const float d_x = __half2float(xb.ds.x);
+        const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                const block_q8_0* wb = W + static_cast<size_t>(row) * nb + b;
+                const float d_w = __half2float(wb->d);
+                const uint8_t* wqs = reinterpret_cast<const uint8_t*>(wb->qs);
+                int dot = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int w4 = static_cast<int>(load_u32_unaligned2(wqs + i * 4));
+                    dot = __dp4a(w4, xq[i], dot);
+                }
+                acc[r] = fmaf(d_w * d_x, static_cast<float>(dot), acc[r]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+void launch_gemv_q8_0_q8_1_dp4a(const block_q8_0* W, const block_q8_1* x_q8,
+                                float* y, int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerWarp = 2;
+    const int nb = K / QK8_0;
+    const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+    const int blocks = (M + rows_per_block - 1) / rows_per_block;
+    gemv_q8_0_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
+}
+
+// =============================================================================
+// Kernel 6: Fused Q6_K Warp-per-row GEMV (exact GGML Q6_K layout)
+// =============================================================================
+
+template <int kWarpsPerBlock>
+__global__ void gemv_q6_k_warp_f32_kernel(const block_q6_K* __restrict__ W,
+                                          const float* __restrict__ x,
+                                          float* __restrict__ y,
+                                          int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (row >= M) return;
+
+    const block_q6_K* row_ptr = W + static_cast<size_t>(row) * nb;
+    float acc = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const block_q6_K* blk = row_ptr + b;
+        const float d = __half2float(blk->d);
+        const float* xb = x + b * QK_K;
+
+        // 2 halves of 128 elements; each of 32 lanes handles 4 elements per half (8 total)
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql = blk->ql + n * 64;
+            const uint8_t* qh = blk->qh + n * 32;
+            const int8_t* sc = blk->scales + n * 8;
+            const float* xn = xb + n * 128;
+
+            const int l = lane;  // 0..31
+            const int is = l >> 4;  // 0 or 1
+            const int8_t q1 = static_cast<int8_t>((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int8_t q3 = static_cast<int8_t>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+
+            float s = 0.0f;
+            s = fmaf(static_cast<float>(sc[is + 0]) * static_cast<float>(q1), xn[l + 0], s);
+            s = fmaf(static_cast<float>(sc[is + 2]) * static_cast<float>(q2), xn[l + 32], s);
+            s = fmaf(static_cast<float>(sc[is + 4]) * static_cast<float>(q3), xn[l + 64], s);
+            s = fmaf(static_cast<float>(sc[is + 6]) * static_cast<float>(q4), xn[l + 96], s);
+            acc = fmaf(d, s, acc);
+        }
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+void launch_gemv_q6_k_warp_f32(const block_q6_K* W, const float* x, float* y,
+                               int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    const int nb = K / QK_K;
+    const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    gemv_q6_k_warp_f32_kernel<kWarpsPerBlock>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x, y, M, nb);
+}
+
+bool launch_gemv_dispatch(const void* W, uint32_t ggml_type,
+                          const float* x, block_q8_1* x_q8_scratch,
+                          float* y, int M, int K, cudaStream_t stream) {
+    switch (ggml_type) {
+        case 0:  // F32
+            launch_gemv_f32_warp(static_cast<const float*>(W), x, y, M, K, stream);
+            return true;
+        case 1:  // F16
+            launch_gemv_fp16_warp_f32(static_cast<const half*>(W), x, y, M, K, stream);
+            return true;
+        case 2:  // Q4_0
+            launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
+            launch_gemv_q4_0_q8_1_dp4a(static_cast<const block_q4_0*>(W), x_q8_scratch, y, M, K, stream);
+            return true;
+        case 8:  // Q8_0
+            launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
+            launch_gemv_q8_0_q8_1_dp4a(static_cast<const block_q8_0*>(W), x_q8_scratch, y, M, K, stream);
+            return true;
+        case 14:  // Q6_K
+            launch_gemv_q6_k_warp_f32(static_cast<const block_q6_K*>(W), x, y, M, K, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace emberlite

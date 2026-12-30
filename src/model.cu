@@ -1,0 +1,424 @@
+#include "emberlite/model.cuh"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+
+#include "emberlite/cuda_check.cuh"
+#include "emberlite/gguf.hpp"
+#include "emberlite/ops.cuh"
+#include "emberlite/q4_0.cuh"
+
+namespace emberlite {
+
+namespace {
+
+bool get_meta_int(const std::unordered_map<std::string, std::string>& meta,
+                  const std::string& key, int& out) {
+    auto it = meta.find(key);
+    if (it == meta.end()) return false;
+    try {
+        out = static_cast<int>(std::stoll(it->second));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool get_meta_float(const std::unordered_map<std::string, std::string>& meta,
+                    const std::string& key, float& out) {
+    auto it = meta.find(key);
+    if (it == meta.end()) return false;
+    try {
+        out = std::stof(it->second);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool load_tensor_to_gpu(FILE* fp,
+                        uint64_t data_offset,
+                        const GgufTensorInfo& info,
+                        std::vector<uint8_t>& staging,
+                        DeviceTensor& dst,
+                        std::string& err) {
+    const uint64_t n_elem = info.n_elements();
+    const uint64_t n_bytes = ggml_type_bytes(info.type, n_elem);
+    if (n_bytes == 0) {
+        err = "Unsupported ggml_type (" + std::to_string(info.type) +
+              ") for tensor " + info.name;
+        return false;
+    }
+
+    if (staging.size() < n_bytes) {
+        staging.resize(n_bytes);
+    }
+
+    const uint64_t file_pos = data_offset + info.offset;
+    if (fseeko(fp, static_cast<off_t>(file_pos), SEEK_SET) != 0) {
+        err = "fseeko failed for tensor " + info.name;
+        return false;
+    }
+    if (fread(staging.data(), 1, n_bytes, fp) != n_bytes) {
+        err = "fread failed for tensor " + info.name;
+        return false;
+    }
+
+    void* d_ptr = nullptr;
+    cudaError_t ce = cudaMalloc(&d_ptr, n_bytes);
+    if (ce != cudaSuccess) {
+        err = std::string("cudaMalloc failed for ") + info.name + ": " +
+              cudaGetErrorString(ce);
+        return false;
+    }
+    ce = cudaMemcpy(d_ptr, staging.data(), n_bytes, cudaMemcpyHostToDevice);
+    if (ce != cudaSuccess) {
+        cudaFree(d_ptr);
+        err = std::string("cudaMemcpy failed for ") + info.name + ": " +
+              cudaGetErrorString(ce);
+        return false;
+    }
+
+    dst.data = d_ptr;
+    dst.type = info.type;
+    dst.n_bytes = n_bytes;
+    if (info.n_dims >= 2) {
+        dst.cols = static_cast<int>(info.dims[0]);
+        dst.rows = static_cast<int>(info.dims[1]);
+    } else {
+        dst.rows = static_cast<int>(info.dims[0]);
+        dst.cols = 1;
+    }
+    return true;
+}
+
+void free_tensor(DeviceTensor& t) {
+    if (t.data != nullptr) {
+        cudaFree(t.data);
+        t.data = nullptr;
+    }
+    t.n_bytes = 0;
+}
+
+}  // namespace
+
+TransformerModel::~TransformerModel() {
+    free_all();
+}
+
+void TransformerModel::free_all() {
+    if (stream_ != nullptr) {
+        cudaStreamSynchronize(stream_);
+        cudaStreamDestroy(stream_);
+        stream_ = nullptr;
+    }
+
+    free_tensor(token_embd_);
+    free_tensor(output_norm_);
+    if (!tied_embeddings_) {
+        free_tensor(output_weight_);
+    } else {
+        output_weight_.data = nullptr;
+    }
+
+    for (auto& L : layers_) {
+        free_tensor(L.attn_norm);
+        free_tensor(L.wq);
+        free_tensor(L.wk);
+        free_tensor(L.wv);
+        free_tensor(L.wo);
+        free_tensor(L.bq);
+        free_tensor(L.bk);
+        free_tensor(L.bv);
+        free_tensor(L.ffn_norm);
+        free_tensor(L.w_gate);
+        free_tensor(L.w_up);
+        free_tensor(L.w_down);
+    }
+    layers_.clear();
+
+    for (half* p : k_cache_) {
+        if (p) cudaFree(p);
+    }
+    for (half* p : v_cache_) {
+        if (p) cudaFree(p);
+    }
+    k_cache_.clear();
+    v_cache_.clear();
+
+    auto safe_free = [](auto*& p) {
+        if (p != nullptr) {
+            cudaFree(p);
+            p = nullptr;
+        }
+    };
+    safe_free(d_x_);
+    safe_free(d_xb_);
+    safe_free(d_xb2_);
+    safe_free(d_q_);
+    safe_free(d_k_);
+    safe_free(d_v_);
+    safe_free(d_att_);
+    safe_free(d_gate_);
+    safe_free(d_up_);
+    safe_free(d_ffn_act_);
+    safe_free(d_logits_);
+    safe_free(d_x_q8_);
+    safe_free(d_argmax_);
+
+    loaded_ = false;
+    tied_embeddings_ = false;
+    total_weight_bytes_ = 0;
+    total_kv_bytes_ = 0;
+}
+
+bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::string& err) {
+    free_all();
+
+    GgufFile gguf;
+    if (!parse_gguf_header(gguf_path, gguf, err)) {
+        return false;
+    }
+
+    auto arch_it = gguf.meta_summary.find("general.architecture");
+    if (arch_it == gguf.meta_summary.end()) {
+        err = "GGUF missing general.architecture";
+        return false;
+    }
+    cfg_.arch = arch_it->second;
+    auto name_it = gguf.meta_summary.find("general.name");
+    cfg_.name = (name_it != gguf.meta_summary.end()) ? name_it->second : gguf_path;
+
+    const std::string p = cfg_.arch + ".";
+    if (!get_meta_int(gguf.meta_summary, p + "block_count", cfg_.n_layers) ||
+        !get_meta_int(gguf.meta_summary, p + "embedding_length", cfg_.hidden_dim) ||
+        !get_meta_int(gguf.meta_summary, p + "feed_forward_length", cfg_.ffn_dim) ||
+        !get_meta_int(gguf.meta_summary, p + "attention.head_count", cfg_.n_heads)) {
+        err = "GGUF missing required architecture metadata for arch=" + cfg_.arch;
+        return false;
+    }
+
+    if (!get_meta_int(gguf.meta_summary, p + "attention.head_count_kv", cfg_.n_kv_heads)) {
+        cfg_.n_kv_heads = cfg_.n_heads;
+    }
+    if (!get_meta_int(gguf.meta_summary, p + "attention.key_length", cfg_.head_dim)) {
+        cfg_.head_dim = cfg_.hidden_dim / cfg_.n_heads;
+    }
+    if (!get_meta_float(gguf.meta_summary, p + "attention.layer_norm_rms_epsilon", cfg_.rms_eps)) {
+        cfg_.rms_eps = 1e-6f;
+    }
+    if (!get_meta_float(gguf.meta_summary, p + "rope.freq_base", cfg_.rope_freq_base)) {
+        cfg_.rope_freq_base = 10000.0f;
+    }
+
+    int model_ctx = 4096;
+    if (get_meta_int(gguf.meta_summary, p + "context_length", model_ctx)) {
+        cfg_.max_seq_len = std::min(max_seq_len, model_ctx);
+    } else {
+        cfg_.max_seq_len = max_seq_len;
+    }
+
+    std::unordered_map<std::string, const GgufTensorInfo*> tmap;
+    tmap.reserve(gguf.tensors.size());
+    for (const auto& t : gguf.tensors) {
+        tmap[t.name] = &t;
+    }
+
+    FILE* fp = fopen(gguf_path.c_str(), "rb");
+    if (!fp) {
+        err = "Failed to open GGUF file for reading: " + gguf_path;
+        return false;
+    }
+
+    std::vector<uint8_t> staging;
+    auto load_req = [&](const std::string& name, DeviceTensor& dst) -> bool {
+        auto it = tmap.find(name);
+        if (it == tmap.end()) {
+            err = "Missing required tensor: " + name;
+            return false;
+        }
+        if (!load_tensor_to_gpu(fp, gguf.data_offset, *it->second, staging, dst, err)) {
+            return false;
+        }
+        total_weight_bytes_ += dst.n_bytes;
+        return true;
+    };
+
+    auto load_opt = [&](const std::string& name, DeviceTensor& dst) -> bool {
+        auto it = tmap.find(name);
+        if (it == tmap.end()) {
+            return true;
+        }
+        if (!load_tensor_to_gpu(fp, gguf.data_offset, *it->second, staging, dst, err)) {
+            return false;
+        }
+        total_weight_bytes_ += dst.n_bytes;
+        return true;
+    };
+
+    if (!load_req("token_embd.weight", token_embd_) ||
+        !load_req("output_norm.weight", output_norm_)) {
+        fclose(fp);
+        free_all();
+        return false;
+    }
+
+    cfg_.vocab_size = token_embd_.rows;
+
+    if (tmap.count("output.weight")) {
+        if (!load_req("output.weight", output_weight_)) {
+            fclose(fp);
+            free_all();
+            return false;
+        }
+        tied_embeddings_ = false;
+    } else {
+        output_weight_ = token_embd_;
+        tied_embeddings_ = true;
+    }
+
+    layers_.resize(cfg_.n_layers);
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        LayerWeights& L = layers_[l];
+        if (!load_req(bp + "attn_norm.weight", L.attn_norm) ||
+            !load_req(bp + "attn_q.weight", L.wq) ||
+            !load_req(bp + "attn_k.weight", L.wk) ||
+            !load_req(bp + "attn_v.weight", L.wv) ||
+            !load_req(bp + "attn_output.weight", L.wo) ||
+            !load_opt(bp + "attn_q.bias", L.bq) ||
+            !load_opt(bp + "attn_k.bias", L.bk) ||
+            !load_opt(bp + "attn_v.bias", L.bv) ||
+            !load_req(bp + "ffn_norm.weight", L.ffn_norm) ||
+            !load_req(bp + "ffn_gate.weight", L.w_gate) ||
+            !load_req(bp + "ffn_up.weight", L.w_up) ||
+            !load_req(bp + "ffn_down.weight", L.w_down)) {
+            fclose(fp);
+            free_all();
+            return false;
+        }
+    }
+    fclose(fp);
+
+    // Allocate FP16 KV caches
+    const size_t kv_elems_per_layer =
+        static_cast<size_t>(cfg_.max_seq_len) * cfg_.n_kv_heads * cfg_.head_dim;
+    const size_t kv_bytes_per_layer = kv_elems_per_layer * sizeof(half);
+    k_cache_.resize(cfg_.n_layers, nullptr);
+    v_cache_.resize(cfg_.n_layers, nullptr);
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        CUDA_CHECK(cudaMalloc(&k_cache_[l], kv_bytes_per_layer));
+        CUDA_CHECK(cudaMalloc(&v_cache_[l], kv_bytes_per_layer));
+        total_kv_bytes_ += 2 * kv_bytes_per_layer;
+    }
+
+    // Allocate device scratch buffers
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+    const int max_k = std::max({cfg_.hidden_dim, cfg_.ffn_dim, q_dim});
+
+    CUDA_CHECK(cudaMalloc(&d_x_, cfg_.hidden_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xb_, cfg_.hidden_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xb2_, cfg_.hidden_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_q_, q_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_k_, kv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_v_, kv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_att_, q_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gate_, cfg_.ffn_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_up_, cfg_.ffn_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ffn_act_, cfg_.ffn_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_logits_, cfg_.vocab_size * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_x_q8_, (max_k / QK8_1) * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMalloc(&d_argmax_, sizeof(int)));
+
+    CUDA_CHECK(cudaStreamCreate(&stream_));
+    loaded_ = true;
+    return true;
+}
+
+void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
+    if (!loaded_ || pos < 0 || pos >= cfg_.max_seq_len) return;
+
+    const int H = cfg_.hidden_dim;
+    const int F = cfg_.ffn_dim;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+
+    // 1. Token embedding lookup
+    if (!launch_embed_lookup(token_embd_.data, token_embd_.type, token_id, H, d_x_, stream_)) {
+        fprintf(stderr, "Unsupported embedding type: %u\n", token_embd_.type);
+        std::exit(1);
+    }
+
+    // 2. Transformer blocks
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& L = layers_[l];
+
+        // Attention RMSNorm
+        launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.attn_norm.data),
+                           d_xb_, H, cfg_.rms_eps, stream_);
+
+        // Q, K, V projections
+        launch_gemv_dispatch(L.wq.data, L.wq.type, d_xb_, d_x_q8_, d_q_, q_dim, H, stream_);
+        launch_gemv_dispatch(L.wk.data, L.wk.type, d_xb_, d_x_q8_, d_k_, kv_dim, H, stream_);
+        launch_gemv_dispatch(L.wv.data, L.wv.type, d_xb_, d_x_q8_, d_v_, kv_dim, H, stream_);
+
+        // Optional QKV biases (Qwen2/2.5)
+        if (L.bq.data) launch_add_f32(d_q_, static_cast<const float*>(L.bq.data), q_dim, stream_);
+        if (L.bk.data) launch_add_f32(d_k_, static_cast<const float*>(L.bk.data), kv_dim, stream_);
+        if (L.bv.data) launch_add_f32(d_v_, static_cast<const float*>(L.bv.data), kv_dim, stream_);
+
+        // RoPE NeoX in-place on Q and K
+        launch_rope_neox_f32(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
+                             cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
+
+        // Append K, V to FP16 KV cache
+        launch_kv_cache_write_f16(d_k_, d_v_, k_cache_[l], v_cache_[l],
+                                  cfg_.n_kv_heads, cfg_.head_dim, pos, stream_);
+
+        // Grouped-Query Attention decode over [0 .. pos]
+        launch_gqa_decode_f16kv(d_q_, k_cache_[l], v_cache_[l], d_att_,
+                                cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                pos + 1, stream_);
+
+        // Output projection + residual
+        launch_gemv_dispatch(L.wo.data, L.wo.type, d_att_, d_x_q8_, d_xb2_, H, q_dim, stream_);
+        launch_add_f32(d_x_, d_xb2_, H, stream_);
+
+        // FFN RMSNorm
+        launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.ffn_norm.data),
+                           d_xb_, H, cfg_.rms_eps, stream_);
+
+        // SwiGLU FFN: w_down(silu(w_gate(xb)) * w_up(xb))
+        launch_gemv_dispatch(L.w_gate.data, L.w_gate.type, d_xb_, d_x_q8_, d_gate_, F, H, stream_);
+        launch_gemv_dispatch(L.w_up.data, L.w_up.type, d_xb_, d_x_q8_, d_up_, F, H, stream_);
+        launch_swiglu_f32(d_gate_, d_up_, d_ffn_act_, F, stream_);
+        launch_gemv_dispatch(L.w_down.data, L.w_down.type, d_ffn_act_, d_x_q8_, d_xb2_, H, F, stream_);
+
+        // Residual
+        launch_add_f32(d_x_, d_xb2_, H, stream_);
+    }
+
+    if (!compute_logits) return;
+
+    // 3. Final RMSNorm + LM head
+    launch_rmsnorm_f32(d_x_, static_cast<const float*>(output_norm_.data),
+                       d_xb_, H, cfg_.rms_eps, stream_);
+    launch_gemv_dispatch(output_weight_.data, output_weight_.type,
+                         d_xb_, d_x_q8_, d_logits_, cfg_.vocab_size, H, stream_);
+}
+
+int TransformerModel::forward_argmax(int token_id, int pos) {
+    forward(token_id, pos, true);
+    launch_argmax_f32(d_logits_, cfg_.vocab_size, d_argmax_, stream_);
+    int next_id = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&next_id, d_argmax_, sizeof(int),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return next_id;
+}
+
+}  // namespace emberlite

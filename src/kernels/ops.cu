@@ -1,4 +1,5 @@
 #include "emberlite/ops.cuh"
+#include "emberlite/q4_0.cuh"
 
 #include <cmath>
 #include <cfloat>
@@ -281,7 +282,6 @@ void launch_gqa_decode_f16kv(const float* q,
                              int head_dim, int seq_len,
                              cudaStream_t stream) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    // Supports head_dim == 128 (Qwen3/Qwen2.5/Llama3 standard) with 4 warps = 128 threads
     constexpr int kWarps = 4;
     if (head_dim == 128) {
         gqa_decode_f16kv_kernel<128, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
@@ -290,6 +290,157 @@ void launch_gqa_decode_f16kv(const float* q,
         gqa_decode_f16kv_kernel<64, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
             q, k_cache, v_cache, out, n_heads, n_kv_heads, seq_len, scale);
     }
+}
+
+// =============================================================================
+// 5. Residual / Bias Add, KV Cache Write, Embedding Lookup, Argmax
+// =============================================================================
+
+__global__ void add_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+void launch_add_f32(float* dst, const float* src, int n, cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    add_f32_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(dst, src, n);
+}
+
+__global__ void kv_cache_write_f16_kernel(const float* __restrict__ k,
+                                          const float* __restrict__ v,
+                                          half* __restrict__ k_cache,
+                                          half* __restrict__ v_cache,
+                                          int kv_dim, int pos) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kv_dim) {
+        const size_t off = static_cast<size_t>(pos) * kv_dim + i;
+        k_cache[off] = __float2half(k[i]);
+        v_cache[off] = __float2half(v[i]);
+    }
+}
+
+void launch_kv_cache_write_f16(const float* k, const float* v,
+                               half* k_cache, half* v_cache,
+                               int n_kv_heads, int head_dim, int pos,
+                               cudaStream_t stream) {
+    const int kv_dim = n_kv_heads * head_dim;
+    constexpr int kThreads = 256;
+    kv_cache_write_f16_kernel<<<(kv_dim + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        k, v, k_cache, v_cache, kv_dim, pos);
+}
+
+__global__ void embed_f32_kernel(const float* __restrict__ w, int token_id, int dim, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) out[i] = w[static_cast<size_t>(token_id) * dim + i];
+}
+
+__global__ void embed_f16_kernel(const half* __restrict__ w, int token_id, int dim, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) out[i] = __half2float(w[static_cast<size_t>(token_id) * dim + i]);
+}
+
+__global__ void embed_q4_0_kernel(const block_q4_0* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
+    const int b = blockIdx.x;
+    const int j = threadIdx.x;  // 0..15
+    if (b >= nb || j >= 16) return;
+    const block_q4_0* blk = w + static_cast<size_t>(token_id) * nb + b;
+    const float d = __half2float(blk->d);
+    const uint8_t q = blk->qs[j];
+    out[b * 32 + j] = static_cast<float>(static_cast<int>(q & 0x0F) - 8) * d;
+    out[b * 32 + j + 16] = static_cast<float>(static_cast<int>(q >> 4) - 8) * d;
+}
+
+__global__ void embed_q8_0_kernel(const block_q8_0* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
+    const int b = blockIdx.x;
+    const int j = threadIdx.x;  // 0..31
+    if (b >= nb || j >= 32) return;
+    const block_q8_0* blk = w + static_cast<size_t>(token_id) * nb + b;
+    const float d = __half2float(blk->d);
+    out[b * 32 + j] = static_cast<float>(blk->qs[j]) * d;
+}
+
+__global__ void embed_q6_k_kernel(const block_q6_K* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
+    const int b = blockIdx.x;
+    const int l = threadIdx.x;  // 0..31
+    if (b >= nb || l >= 32) return;
+    const block_q6_K* blk = w + static_cast<size_t>(token_id) * nb + b;
+    const float d = __half2float(blk->d);
+    float* ob = out + b * QK_K;
+    for (int n = 0; n < 2; ++n) {
+        const uint8_t* ql = blk->ql + n * 64;
+        const uint8_t* qh = blk->qh + n * 32;
+        const int8_t* sc = blk->scales + n * 8;
+        float* on = ob + n * 128;
+        const int is = l >> 4;
+        const int8_t q1 = static_cast<int8_t>((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+        const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+        const int8_t q3 = static_cast<int8_t>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+        const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+        on[l + 0] = d * sc[is + 0] * q1;
+        on[l + 32] = d * sc[is + 2] * q2;
+        on[l + 64] = d * sc[is + 4] * q3;
+        on[l + 96] = d * sc[is + 6] * q4;
+    }
+}
+
+bool launch_embed_lookup(const void* embd_dev, uint32_t ggml_type,
+                         int token_id, int hidden_dim, float* out,
+                         cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    switch (ggml_type) {
+        case 0:
+            embed_f32_kernel<<<(hidden_dim + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+                static_cast<const float*>(embd_dev), token_id, hidden_dim, out);
+            return true;
+        case 1:
+            embed_f16_kernel<<<(hidden_dim + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+                static_cast<const half*>(embd_dev), token_id, hidden_dim, out);
+            return true;
+        case 2:
+            embed_q4_0_kernel<<<hidden_dim / QK4_0, 16, 0, stream>>>(
+                static_cast<const block_q4_0*>(embd_dev), token_id, hidden_dim / QK4_0, out);
+            return true;
+        case 8:
+            embed_q8_0_kernel<<<hidden_dim / QK8_0, 32, 0, stream>>>(
+                static_cast<const block_q8_0*>(embd_dev), token_id, hidden_dim / QK8_0, out);
+            return true;
+        case 14:
+            embed_q6_k_kernel<<<hidden_dim / QK_K, 32, 0, stream>>>(
+                static_cast<const block_q6_K*>(embd_dev), token_id, hidden_dim / QK_K, out);
+            return true;
+        default:
+            return false;
+    }
+}
+
+__global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int* __restrict__ out_id) {
+    __shared__ float sm_val[256];
+    __shared__ int sm_idx[256];
+    const int tid = threadIdx.x;
+    float best_v = -FLT_MAX;
+    int best_i = 0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    sm_val[tid] = best_v;
+    sm_idx[tid] = best_i;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s && sm_val[tid + s] > sm_val[tid]) {
+            sm_val[tid] = sm_val[tid + s];
+            sm_idx[tid] = sm_idx[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *out_id = sm_idx[0];
+}
+
+void launch_argmax_f32(const float* logits, int vocab_size, int* out_id, cudaStream_t stream) {
+    argmax_f32_kernel<<<1, 256, 0, stream>>>(logits, vocab_size, out_id);
 }
 
 // =============================================================================

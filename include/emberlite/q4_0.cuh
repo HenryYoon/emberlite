@@ -8,16 +8,32 @@
 namespace emberlite {
 
 constexpr int QK4_0 = 32;
+constexpr int QK8_0 = 32;
 constexpr int QK8_1 = 32;
+constexpr int QK_K = 256;
 
-// Exact GGUF block_q4_0 layout: 18 bytes for 32 weights.
-// NOTE: sizeof(block_q4_0) == 18 (2-byte aligned, NOT 4-byte aligned!).
-// Never cast qs to uint32_t* directly in CUDA kernels on sm_86; load uint16_t pairs.
+// Exact GGUF block_q4_0 layout: 18 bytes for 32 weights (2-byte aligned).
 struct block_q4_0 {
     half d;
     uint8_t qs[QK4_0 / 2];
 };
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be exactly 18 bytes");
+
+// Exact GGUF block_q8_0 layout: 34 bytes for 32 weights (2-byte aligned).
+struct block_q8_0 {
+    half d;
+    int8_t qs[QK8_0];
+};
+static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be exactly 34 bytes");
+
+// Exact GGUF block_q6_K layout: 210 bytes for 256 weights (2-byte aligned).
+struct block_q6_K {
+    uint8_t ql[QK_K / 2];      // quants, lower 4 bits
+    uint8_t qh[QK_K / 4];      // quants, upper 2 bits
+    int8_t scales[QK_K / 16];  // scales, quantized with 8 bits
+    half d;                    // super-block scale
+};
+static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be exactly 210 bytes");
 
 // Exact Q8_1 activation block layout: 36 bytes for 32 activations (4-byte aligned).
 // ds.x = scale (d), ds.y = d * sum(qs) for O(1) Q4_0 zero-point (-8) correction.
@@ -32,9 +48,15 @@ void quantize_row_q4_0_ref(const float* src, block_q4_0* dst, int k);
 void dequant_row_q4_0_to_fp16_ref(const block_q4_0* src, half* dst, int k);
 void gemv_q4_0_cpu_ref(const block_q4_0* W, const float* x, float* y, int M, int K);
 
-// GPU GEMV launchers (y[M] = W[M, K] * x[K], K must be a multiple of 32)
+// GPU GEMV launchers (y[M] = W[M, K] * x[K])
 void launch_gemv_fp16_naive(const half* W, const float* x, float* y,
                             int M, int K, cudaStream_t stream = nullptr);
+
+void launch_gemv_fp16_warp_f32(const half* W, const float* x, float* y,
+                               int M, int K, cudaStream_t stream = nullptr);
+
+void launch_gemv_f32_warp(const float* W, const float* x, float* y,
+                          int M, int K, cudaStream_t stream = nullptr);
 
 void launch_gemv_q4_0_warp_f32(const block_q4_0* W, const float* x, float* y,
                                int M, int K, cudaStream_t stream = nullptr);
@@ -45,5 +67,19 @@ void launch_quantize_x_q8_1(const float* x, block_q8_1* x_q8,
 void launch_gemv_q4_0_q8_1_dp4a(const block_q4_0* W, const block_q8_1* x_q8,
                                 float* y, int M, int K,
                                 cudaStream_t stream = nullptr);
+
+void launch_gemv_q8_0_q8_1_dp4a(const block_q8_0* W, const block_q8_1* x_q8,
+                                float* y, int M, int K,
+                                cudaStream_t stream = nullptr);
+
+void launch_gemv_q6_k_warp_f32(const block_q6_K* W, const float* x, float* y,
+                               int M, int K, cudaStream_t stream = nullptr);
+
+// Dispatches GEMV by GGUF tensor type (Q4_0, Q8_0, Q6_K, F16, F32).
+// Returns false if type is unsupported.
+bool launch_gemv_dispatch(const void* W, uint32_t ggml_type,
+                          const float* x, block_q8_1* x_q8_scratch,
+                          float* y, int M, int K,
+                          cudaStream_t stream = nullptr);
 
 }  // namespace emberlite

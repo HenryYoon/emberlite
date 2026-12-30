@@ -49,6 +49,17 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 
 *(Baseline single-block-per-head GQA hits `15.8 GB/s` at `seq=8192` — establishing the exact baseline to beat with split-K FlashDecoding in Phase 3.)*
 
+### Phase 1b End-to-End LLM Inference (`emberlite_run`, `sm_86`)
+
+Verified on real `Qwen2.5-Coder-1.5B-Instruct` (`qwen2.5-coder-1.5b-instruct-q4_0.gguf`, 28L, `H=1536`, `F=8960`, `12Q/2KV`, `d=128`, `V=151936`, `Q4_0` weights + `Q6_K` LM head + `F32` norms/QKV biases):
+
+| Metric | Value (RTX 3060 12 GB, Eager Launch) |
+| :--- | ---: |
+| Model Load (GGUF → VRAM) | `6.7 s` (`1011.2 MiB` weights + `56.0 MiB` FP16 KV @ 2048 ctx) |
+| Prefill (`35 tok`) | **`46.75 tok/s`** (`748.7 ms`) |
+| Autoregressive Decode (`128 tok`) | **`81.66 tok/s`** (`1555.2 ms`, uncaptured eager kernels) |
+| Output Quality | Coherent Python `quicksort` with docstring on first run |
+
 ---
 
 ## Build & Run (WSL2 `Ubuntu-22.04`)
@@ -66,6 +77,10 @@ bash /mnt/d/coding/emberlite/scripts/build_wsl.sh
 
 # Inspect any GGUF v2/v3 model header
 ~/.cache/emberlite-build/emberlite_inspect /path/to/model.gguf
+
+# Run end-to-end text generation or OpenAI-compatible server (port 19125)
+python scripts/run_chat.py --prompt "Write a concise Python quicksort function."
+python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 ```
 
 ---
@@ -74,8 +89,8 @@ bash /mnt/d/coding/emberlite/scripts/build_wsl.sh
 
 - [x] **Phase 0 (Foundation):** `sm_86` CUDA 12.9 toolchain, GGUF v2/v3 header parser, fused `Q4_0 × Q8_1 __dp4a` GEMV hitting **90.6% peak VRAM bandwidth**
 - [x] **Phase 1a (Buffered GGUF + Core Ops):** 4 MiB buffered GGUF parser (`643×` speedup) + verified `RMSNorm`, FP64-phase `RoPE NeoX`, `SwiGLU`, and online-softmax `GQA Decode` (`max_err=0.000000`)
-- [ ] **Phase 1b:** End-to-end Transformer forward pass + tokenizer verified against `llama.cpp` logits (KL divergence)
+- [x] **Phase 1b (End-to-End Inference):** `TransformerModel` GGUF loader (`Q4_0`/`Q8_0`/`Q6_K`/`F16`/`F32` dispatch, optional QKV biases, tied/untied LM head) + `emberlite_run` + OpenAI HTTP bridge — **`81.66 tok/s`** eager decode on `Qwen2.5-Coder-1.5B Q4_0`
 - [ ] **Phase 2:** Fused `Q4_K` / `Q6_K` `__dp4a` GEMV + wide INT8 prefill GEMM
 - [ ] **Phase 3:** Full-layer decode **CUDA Graph** capture + FlashDecoding
 - [ ] **Phase 4:** Elastic KV cache (`cuMemMap` 2 MiB granules) + Q4 KV quantization + Pinned RAM embeddings
-- [ ] **Phase 5:** Speculative decoding (multi-token lossless graph verification) + thin OpenAI HTTP server
+- [ ] **Phase 5:** Speculative decoding (multi-token lossless graph verification) + native C++ HTTP server

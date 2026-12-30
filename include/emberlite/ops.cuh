@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -36,6 +37,25 @@ void launch_gqa_decode_f16kv(const float* q,
                              int n_heads, int n_kv_heads,
                              int head_dim, int seq_len,
                              cudaStream_t stream = nullptr);
+
+// In-place elementwise add: dst[i] += src[i] (residual & QKV bias)
+void launch_add_f32(float* dst, const float* src, int n,
+                    cudaStream_t stream = nullptr);
+
+// Copy FP32 K, V of current token into FP16 KV cache at position `pos`
+void launch_kv_cache_write_f16(const float* k, const float* v,
+                               half* k_cache, half* v_cache,
+                               int n_kv_heads, int head_dim, int pos,
+                               cudaStream_t stream = nullptr);
+
+// Dequantize single token embedding row (supports F32, F16, Q4_0, Q8_0, Q6_K)
+bool launch_embed_lookup(const void* embd_dev, uint32_t ggml_type,
+                         int token_id, int hidden_dim, float* out,
+                         cudaStream_t stream = nullptr);
+
+// Fast GPU argmax over logits[vocab_size] -> *out_id (device int)
+void launch_argmax_f32(const float* logits, int vocab_size, int* out_id,
+                       cudaStream_t stream = nullptr);
 
 // CPU reference implementations for numerical parity tests
 void rmsnorm_cpu_ref(const float* x, const float* weight, float* y,
