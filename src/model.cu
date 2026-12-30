@@ -280,17 +280,31 @@ void TransformerModel::free_all() {
         cudaFreeHost(h_expert_ids_);
         h_expert_ids_ = nullptr;
     }
+    if (h_slot_ids_ != nullptr) {
+        cudaFreeHost(h_slot_ids_);
+        h_slot_ids_ = nullptr;
+    }
+    cache_meta_.clear();
+    expert_to_slot_.clear();
+    cache_slots_ = 0;
+    cache_gate_stride_ = 0;
+    cache_up_stride_ = 0;
+    cache_down_stride_ = 0;
+    cache_clock_ = 0;
+    cache_hits_ = 0;
+    cache_misses_ = 0;
 
     loaded_ = false;
     tied_embeddings_ = false;
     total_weight_bytes_ = 0;
     total_pinned_bytes_ = 0;
     total_kv_bytes_ = 0;
+    total_cache_bytes_ = 0;
     offloaded_moe_layers_ = 0;
 }
 
 bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::string& err,
-                            int vram_budget_mb) {
+                            int vram_budget_mb, int lru_cache_mb) {
     free_all();
 
     GgufFile gguf;
@@ -459,6 +473,24 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
         return ggml_type_bytes(it->second->type, it->second->n_elements());
     };
 
+    // Check upfront whether the entire model fits in VRAM; if not, reserve `lru_cache_bytes`
+    // out of `vram_budget_bytes` for the Global GPU LRU Expert Cache.
+    uint64_t total_model_bytes = 0;
+    for (const auto& t : gguf.tensors) {
+        total_model_bytes += ggml_type_bytes(t.type, t.n_elements());
+    }
+    const bool will_offload =
+        (cfg_.n_experts > 0) &&
+        (total_model_bytes + planned_kv_bytes + kScratchReserveBytes > vram_budget_bytes);
+
+    size_t lru_reserve_bytes = 0;
+    if (will_offload && lru_cache_mb > 0) {
+        const size_t req = static_cast<size_t>(lru_cache_mb) * 1024ULL * 1024ULL;
+        // Cap LRU reserve to at most 60% of vram_budget_bytes so hot non-expert tensors + KV always fit
+        const size_t max_res = (vram_budget_bytes * 6) / 10;
+        lru_reserve_bytes = std::min(req, max_res);
+    }
+
     size_t max_stage_gate_slice = 0;
     size_t max_stage_up_slice = 0;
     size_t max_stage_down_slice = 0;
@@ -501,7 +533,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
                 tensor_bytes_of(bp + "ffn_up_exps.weight") +
                 tensor_bytes_of(bp + "ffn_down_exps.weight");
             const uint64_t projected_vram =
-                total_weight_bytes_ + planned_kv_bytes + kScratchReserveBytes + exps_bytes;
+                total_weight_bytes_ + planned_kv_bytes + kScratchReserveBytes +
+                lru_reserve_bytes + exps_bytes;
 
             if (projected_vram <= vram_budget_bytes) {
                 L.experts_offloaded = false;
@@ -586,15 +619,32 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
                               static_cast<size_t>(cfg_.n_experts_used) * cfg_.hidden_dim * sizeof(float)));
 
         if (offloaded_moe_layers_ > 0) {
-            CUDA_CHECK(cudaMalloc(&d_stage_gate_, max_stage_gate_slice * cfg_.n_experts_used));
-            CUDA_CHECK(cudaMalloc(&d_stage_up_, max_stage_up_slice * cfg_.n_experts_used));
-            CUDA_CHECK(cudaMalloc(&d_stage_down_, max_stage_down_slice * cfg_.n_experts_used));
+            cache_gate_stride_ = max_stage_gate_slice;
+            cache_up_stride_ = max_stage_up_slice;
+            cache_down_stride_ = max_stage_down_slice;
+            const size_t slot_bytes = cache_gate_stride_ + cache_up_stride_ + cache_down_stride_;
+
+            // Use all remaining VRAM budget (including lru_reserve_bytes) for the LRU Expert Cache
+            const size_t used_so_far = total_weight_bytes_ + total_kv_bytes_ + kScratchReserveBytes;
+            size_t avail_for_cache = (vram_budget_bytes > used_so_far) ? (vram_budget_bytes - used_so_far) : 0;
+            int n_slots = (slot_bytes > 0) ? static_cast<int>(avail_for_cache / slot_bytes) : cfg_.n_experts_used;
+            const int max_useful = offloaded_moe_layers_ * cfg_.n_experts;
+            if (n_slots < cfg_.n_experts_used) n_slots = cfg_.n_experts_used;
+            if (n_slots > max_useful) n_slots = max_useful;
+            cache_slots_ = n_slots;
+
+            CUDA_CHECK(cudaMalloc(&d_stage_gate_, cache_gate_stride_ * cache_slots_));
+            CUDA_CHECK(cudaMalloc(&d_stage_up_, cache_up_stride_ * cache_slots_));
+            CUDA_CHECK(cudaMalloc(&d_stage_down_, cache_down_stride_ * cache_slots_));
+            total_cache_bytes_ = slot_bytes * static_cast<size_t>(cache_slots_);
+
+            cache_meta_.assign(cache_slots_, CacheSlot{});
+            expert_to_slot_.assign(static_cast<size_t>(cfg_.n_layers) * cfg_.n_experts, -1);
+
             CUDA_CHECK(cudaMalloc(&d_slot_ids_, cfg_.n_experts_used * sizeof(int)));
-            std::vector<int> identity(cfg_.n_experts_used);
-            for (int k = 0; k < cfg_.n_experts_used; ++k) identity[k] = k;
-            CUDA_CHECK(cudaMemcpy(d_slot_ids_, identity.data(),
-                                  cfg_.n_experts_used * sizeof(int), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaHostAlloc(&h_expert_ids_, cfg_.n_experts_used * sizeof(int),
+                                     cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_slot_ids_, cfg_.n_experts_used * sizeof(int),
                                      cudaHostAllocDefault));
         }
     }
@@ -707,7 +757,7 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                                          L.moe_down_exps.slice_bytes, d_expert_ids_, K_used,
                                          d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
             } else {
-                // Pinned-RAM -> VRAM on-demand DMA staging path (only top_k experts cross PCIe)
+                // Global GPU VRAM LRU Expert Cache + on-demand PCIe DMA only on cache misses
                 CUDA_CHECK(cudaMemcpyAsync(h_expert_ids_, d_expert_ids_,
                                            K_used * sizeof(int), cudaMemcpyDeviceToHost, stream_));
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -719,31 +769,74 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                 uint8_t* d_su = static_cast<uint8_t*>(d_stage_up_);
                 uint8_t* d_sd = static_cast<uint8_t*>(d_stage_down_);
 
+                // Pass 1: pin all cache hits for this layer so Pass 2 never evicts them
                 for (int k = 0; k < K_used; ++k) {
-                    const size_t e = static_cast<size_t>(h_expert_ids_[k]);
-                    CUDA_CHECK(cudaMemcpyAsync(d_sg + k * L.moe_gate_exps.slice_bytes,
-                                               h_gate_base + e * L.moe_gate_exps.slice_bytes,
+                    const int e = h_expert_ids_[k];
+                    const int slot = expert_to_slot_[static_cast<size_t>(l) * E + e];
+                    if (slot >= 0) {
+                        cache_meta_[slot].last_used = ++cache_clock_;
+                        h_slot_ids_[k] = slot;
+                        ++cache_hits_;
+                    } else {
+                        h_slot_ids_[k] = -1;
+                    }
+                }
+
+                // Pass 2: evict LRU slot and DMA from Pinned Host RAM only for cache misses
+                for (int k = 0; k < K_used; ++k) {
+                    if (h_slot_ids_[k] >= 0) continue;
+                    ++cache_misses_;
+                    const int e = h_expert_ids_[k];
+
+                    int victim = 0;
+                    uint64_t oldest = cache_meta_[0].last_used;
+                    for (int s = 1; s < cache_slots_; ++s) {
+                        if (cache_meta_[s].last_used < oldest) {
+                            oldest = cache_meta_[s].last_used;
+                            victim = s;
+                            if (oldest == 0) break;  // empty slot
+                        }
+                    }
+
+                    if (cache_meta_[victim].layer >= 0) {
+                        const size_t old_key =
+                            static_cast<size_t>(cache_meta_[victim].layer) * E +
+                            cache_meta_[victim].expert;
+                        expert_to_slot_[old_key] = -1;
+                    }
+
+                    cache_meta_[victim].layer = l;
+                    cache_meta_[victim].expert = e;
+                    cache_meta_[victim].last_used = ++cache_clock_;
+                    expert_to_slot_[static_cast<size_t>(l) * E + e] = victim;
+                    h_slot_ids_[k] = victim;
+
+                    CUDA_CHECK(cudaMemcpyAsync(d_sg + static_cast<size_t>(victim) * cache_gate_stride_,
+                                               h_gate_base + static_cast<size_t>(e) * L.moe_gate_exps.slice_bytes,
                                                L.moe_gate_exps.slice_bytes,
                                                cudaMemcpyHostToDevice, stream_));
-                    CUDA_CHECK(cudaMemcpyAsync(d_su + k * L.moe_up_exps.slice_bytes,
-                                               h_up_base + e * L.moe_up_exps.slice_bytes,
+                    CUDA_CHECK(cudaMemcpyAsync(d_su + static_cast<size_t>(victim) * cache_up_stride_,
+                                               h_up_base + static_cast<size_t>(e) * L.moe_up_exps.slice_bytes,
                                                L.moe_up_exps.slice_bytes,
                                                cudaMemcpyHostToDevice, stream_));
-                    CUDA_CHECK(cudaMemcpyAsync(d_sd + k * L.moe_down_exps.slice_bytes,
-                                               h_down_base + e * L.moe_down_exps.slice_bytes,
+                    CUDA_CHECK(cudaMemcpyAsync(d_sd + static_cast<size_t>(victim) * cache_down_stride_,
+                                               h_down_base + static_cast<size_t>(e) * L.moe_down_exps.slice_bytes,
                                                L.moe_down_exps.slice_bytes,
                                                cudaMemcpyHostToDevice, stream_));
                 }
 
+                CUDA_CHECK(cudaMemcpyAsync(d_slot_ids_, h_slot_ids_,
+                                           K_used * sizeof(int), cudaMemcpyHostToDevice, stream_));
+
                 launch_moe_gemv_dispatch(d_stage_gate_, L.moe_gate_exps.type,
-                                         L.moe_gate_exps.slice_bytes, d_slot_ids_, K_used,
+                                         cache_gate_stride_, d_slot_ids_, K_used,
                                          d_xb_, 0, d_x_q8_, d_moe_gate_, M_ffn, H, stream_);
                 launch_moe_gemv_dispatch(d_stage_up_, L.moe_up_exps.type,
-                                         L.moe_up_exps.slice_bytes, d_slot_ids_, K_used,
+                                         cache_up_stride_, d_slot_ids_, K_used,
                                          d_xb_, 0, d_x_q8_, d_moe_up_, M_ffn, H, stream_);
                 launch_swiglu_f32(d_moe_gate_, d_moe_up_, d_moe_act_, K_used * M_ffn, stream_);
                 launch_moe_gemv_dispatch(d_stage_down_, L.moe_down_exps.type,
-                                         L.moe_down_exps.slice_bytes, d_slot_ids_, K_used,
+                                         cache_down_stride_, d_slot_ids_, K_used,
                                          d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
             }
 

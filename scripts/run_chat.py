@@ -70,7 +70,7 @@ def format_prompt(messages: list[dict], template: str) -> str:
 
 class EmberliteWorker:
     def __init__(self, bin_path: str, model_path: str, max_ctx: int, eos_csv: str,
-                 vram_budget_mb: int, use_wsl: bool):
+                 vram_budget_mb: int, lru_cache_mb: int, use_wsl: bool):
         cmd = (
             ["wsl", "-d", "Ubuntu-22.04", "--", bin_path]
             if use_wsl
@@ -80,6 +80,7 @@ class EmberliteWorker:
             "--model", model_path,
             "--max-ctx", str(max_ctx),
             "--vram-budget-mb", str(vram_budget_mb),
+            "--lru-cache-mb", str(lru_cache_mb),
             "--eos", eos_csv,
             "--serve-stdio",
         ]
@@ -252,11 +253,13 @@ def main():
     ap.add_argument("--chat-template", default="chatml", choices=["chatml", "olmoe"])
     ap.add_argument("--eos", default="151645,151643")
     ap.add_argument("--vram-budget-mb", type=int, default=0)
+    ap.add_argument("--lru-cache-mb", type=int, default=3072)
     args = ap.parse_args()
 
     use_wsl = os.name == "nt"
     tok = ensure_tokenizer(Path(args.tokenizer))
-    worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos, args.vram_budget_mb, use_wsl)
+    worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos,
+                             args.vram_budget_mb, args.lru_cache_mb, use_wsl)
     try:
         if args.serve:
             run_openai_server(worker, tok, args.host, args.port, args.model_id, args.chat_template)
@@ -274,7 +277,8 @@ def main():
                 f"Prefill: {int(stats.get('prefill_tok', 0))} tok in {stats.get('prefill_ms', 0):.2f} ms "
                 f"({stats.get('prefill_tps', 0):.2f} tok/s) | "
                 f"Decode: {int(stats.get('gen_tok', 0))} tok in {stats.get('decode_ms', 0):.2f} ms "
-                f"({stats.get('decode_tps', 0):.2f} tok/s)"
+                f"({stats.get('decode_tps', 0):.2f} tok/s) | "
+                f"LRU Hit: {stats.get('lru_hit_pct', 0):.1f}%"
             )
     finally:
         worker.close()

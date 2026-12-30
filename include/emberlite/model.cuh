@@ -88,8 +88,10 @@ public:
 
     // Load weights from GGUF into VRAM, automatically spilling MoE expert tensors
     // into Pinned Host RAM (cudaHostAlloc) when exceeding `vram_budget_mb` (0 = auto).
+    // When offloaded layers exist, reserves `lru_cache_mb` (default 2048 MiB) of VRAM
+    // for a global GPU LRU Expert Cache to eliminate redundant PCIe DMA transfers.
     bool load(const std::string& gguf_path, int max_seq_len, std::string& err,
-              int vram_budget_mb = 0);
+              int vram_budget_mb = 0, int lru_cache_mb = 2048);
     void free_all();
 
     // Forward pass through all transformer blocks (updates KV cache at `pos`).
@@ -103,15 +105,27 @@ public:
     double total_weight_mb() const { return static_cast<double>(total_weight_bytes_) / (1024.0 * 1024.0); }
     double total_pinned_mb() const { return static_cast<double>(total_pinned_bytes_) / (1024.0 * 1024.0); }
     double total_kv_mb() const { return static_cast<double>(total_kv_bytes_) / (1024.0 * 1024.0); }
+    double total_cache_mb() const { return static_cast<double>(total_cache_bytes_) / (1024.0 * 1024.0); }
     int offloaded_moe_layers() const { return offloaded_moe_layers_; }
+    int cache_slots() const { return cache_slots_; }
+    uint64_t cache_hits() const { return cache_hits_; }
+    uint64_t cache_misses() const { return cache_misses_; }
+    void reset_cache_stats() { cache_hits_ = 0; cache_misses_ = 0; }
 
 private:
+    struct CacheSlot {
+        int layer = -1;
+        int expert = -1;
+        uint64_t last_used = 0;
+    };
+
     ModelConfig cfg_;
     bool loaded_ = false;
     bool tied_embeddings_ = false;
     uint64_t total_weight_bytes_ = 0;
     uint64_t total_pinned_bytes_ = 0;
     uint64_t total_kv_bytes_ = 0;
+    uint64_t total_cache_bytes_ = 0;
     int offloaded_moe_layers_ = 0;
 
     DeviceTensor token_embd_;
@@ -146,12 +160,22 @@ private:
     float* d_moe_act_ = nullptr;
     float* d_moe_down_ = nullptr;
 
-    // On-demand VRAM staging buffers for Pinned-RAM offloaded MoE layers
+    // Global GPU VRAM LRU Expert Cache for Pinned-RAM offloaded MoE layers
     void* d_stage_gate_ = nullptr;
     void* d_stage_up_ = nullptr;
     void* d_stage_down_ = nullptr;
-    int* d_slot_ids_ = nullptr;    // [0, 1, ..., top_k - 1] on GPU
+    size_t cache_gate_stride_ = 0;
+    size_t cache_up_stride_ = 0;
+    size_t cache_down_stride_ = 0;
+    int cache_slots_ = 0;
+    std::vector<CacheSlot> cache_meta_;
+    std::vector<int> expert_to_slot_;
+    uint64_t cache_clock_ = 0;
+    uint64_t cache_hits_ = 0;
+    uint64_t cache_misses_ = 0;
+    int* d_slot_ids_ = nullptr;    // active slot indices [top_k] on GPU
     int* h_expert_ids_ = nullptr;  // pinned host readback buffer [top_k]
+    int* h_slot_ids_ = nullptr;    // pinned host slot-index upload buffer [top_k]
 
     cudaStream_t stream_ = nullptr;
 };

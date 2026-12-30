@@ -26,7 +26,8 @@ std::vector<int> parse_csv_ints(const std::string& s) {
 void print_usage(const char* prog) {
     std::fprintf(stderr,
                  "Usage: %s --model <gguf> [--tokens id1,id2,...] [--gen 128] "
-                 "[--max-ctx 2048] [--vram-budget-mb 0] [--eos 151645,151643] [--serve-stdio]\n",
+                 "[--max-ctx 2048] [--vram-budget-mb 0] [--lru-cache-mb 2048] "
+                 "[--eos 151645,151643] [--serve-stdio]\n",
                  prog);
 }
 
@@ -86,6 +87,7 @@ int main(int argc, char** argv) {
     int max_gen = 128;
     int max_ctx = 2048;
     int vram_budget_mb = 0;
+    int lru_cache_mb = 2048;
     bool serve_stdio = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -100,6 +102,8 @@ int main(int argc, char** argv) {
             max_ctx = std::stoi(argv[++i]);
         } else if (arg == "--vram-budget-mb" && i + 1 < argc) {
             vram_budget_mb = std::stoi(argv[++i]);
+        } else if (arg == "--lru-cache-mb" && i + 1 < argc) {
+            lru_cache_mb = std::stoi(argv[++i]);
         } else if (arg == "--eos" && i + 1 < argc) {
             eos_csv = argv[++i];
         } else if (arg == "--serve-stdio") {
@@ -118,7 +122,7 @@ int main(int argc, char** argv) {
     emberlite::TransformerModel model;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!model.load(model_path, max_ctx, err, vram_budget_mb)) {
+    if (!model.load(model_path, max_ctx, err, vram_budget_mb, lru_cache_mb)) {
         std::fprintf(stderr, "Load failed: %s\n", err.c_str());
         return 1;
     }
@@ -130,12 +134,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "[emberlite] Loaded %s (%s MoE %dE/top-%d norm=%d) in %.1f ms | "
                      "%dL H=%d MoE_F=%d Q=%d KV=%d D=%d V=%d | "
-                     "VRAM=%.1f MiB PinnedRAM=%.1f MiB (%d/%dL offloaded) KV(ctx=%d)=%.1f MiB\n",
+                     "VRAM=%.1f MiB LRU=%.1f MiB (%d slots) PinnedRAM=%.1f MiB (%d/%dL offloaded) KV(ctx=%d)=%.1f MiB\n",
                      c.name.c_str(), c.arch.c_str(), c.n_experts, c.n_experts_used,
                      c.moe_norm_topk ? 1 : 0, load_ms,
                      c.n_layers, c.hidden_dim, c.moe_ffn_dim, c.n_heads, c.n_kv_heads, c.head_dim,
-                     c.vocab_size, model.total_weight_mb(), model.total_pinned_mb(),
-                     model.offloaded_moe_layers(), c.n_layers, c.max_seq_len, model.total_kv_mb());
+                     c.vocab_size, model.total_weight_mb(), model.total_cache_mb(), model.cache_slots(),
+                     model.total_pinned_mb(), model.offloaded_moe_layers(), c.n_layers,
+                     c.max_seq_len, model.total_kv_mb());
     } else {
         std::fprintf(stderr,
                      "[emberlite] Loaded %s (%s) in %.1f ms | %dL H=%d F=%d Q=%d KV=%d D=%d V=%d | "
@@ -159,6 +164,7 @@ int main(int argc, char** argv) {
             if (bar == std::string::npos) continue;
             int req_gen = std::stoi(line.substr(0, bar));
             auto prompt = parse_csv_ints(line.substr(bar + 1));
+            model.reset_cache_stats();
             auto st = run_generation(model, prompt, req_gen, eos_ids);
 
             std::printf("GEN:");
@@ -168,9 +174,11 @@ int main(int argc, char** argv) {
             double prefill_tps = (st.prefill_ms > 0.0) ? (st.prefill_tokens * 1000.0 / st.prefill_ms) : 0.0;
             int dec_n = static_cast<int>(st.generated.size()) - 1;
             double decode_tps = (dec_n > 0 && st.decode_ms > 0.0) ? (dec_n * 1000.0 / st.decode_ms) : 0.0;
-            std::printf("\nSTATS:prefill_tok=%d,prefill_ms=%.2f,prefill_tps=%.2f,gen_tok=%zu,decode_ms=%.2f,decode_tps=%.2f\n",
+            uint64_t tot = model.cache_hits() + model.cache_misses();
+            double hit_pct = (tot > 0) ? (100.0 * model.cache_hits() / tot) : 0.0;
+            std::printf("\nSTATS:prefill_tok=%d,prefill_ms=%.2f,prefill_tps=%.2f,gen_tok=%zu,decode_ms=%.2f,decode_tps=%.2f,lru_hit_pct=%.1f\n",
                         st.prefill_tokens, st.prefill_ms, prefill_tps,
-                        st.generated.size(), st.decode_ms, decode_tps);
+                        st.generated.size(), st.decode_ms, decode_tps, hit_pct);
             std::fflush(stdout);
         }
         return 0;

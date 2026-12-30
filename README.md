@@ -58,7 +58,8 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 | :--- | :--- | :--- | ---: | ---: | ---: |
 | `Qwen2.5-Coder-1.5B-Instruct` | `qwen2` Dense (`Q4_0` + `Q6_K`) | 1.5B / 1.5B | `1011 + 56 MiB` | `46.75 tok/s` | **`81.66 tok/s`** |
 | `OLMoE-1B-7B-0924-Instruct` | `olmoe` **MoE 64E/top-8** (`Q4_0`+`Q4_1`+`Q6_K`, QK-Norm) | **1.3B / 6.9B** | `3760 + 256 MiB` (0/16L offload) | `76.43 tok/s` | **`127.68 tok/s`** |
-| **`Qwen3-30B-A3B`** | `qwen3moe` **MoE 128E/top-8** (`Q4_K`+`Q5_K`+`Q6_K`, per-head QK-Norm) | **3.0B / 30B** | `9514 MiB` VRAM + `7128 MiB` Pinned RAM (22/48L offload) | `9.02 tok/s` | **`9.39 tok/s`** |
+| `Qwen3-30B-A3B` *(No LRU)* | `qwen3moe` **MoE 128E/top-8** (`Q4_K`+`Q5_K`+`Q6_K`, per-head QK-Norm) | **3.0B / 30B** | `9514 MiB` VRAM + `7128 MiB` Pinned RAM (22/48L offload) | `9.02 tok/s` | `9.39 tok/s` |
+| **`Qwen3-30B-A3B` (+ GPU LRU Cache)** | `qwen3moe` **MoE 128E/top-8** (`3860 MiB` LRU = `1525` slots, **`84.7%` hit**) | **3.0B / 30B** | `5626 + 3860 MiB` VRAM + `11016 MiB` Pinned RAM (34/48L) | **`16.84 tok/s`** | **`24.29 tok/s` (2.59×)** |
 
 - **Zero-sync GPU MoE execution:** Router softmax + top-K runs on-GPU (`32.6 us`), followed by 2D-grid indirect-indexed expert GEMV (`grid = (row_blocks, top_k)`) over 3D-packed `*_exps` GGUF tensors — **zero CPU-GPU syncs per layer**, ready for CUDA Graph capture.
 - **Broad MoE compatibility:** Supports 3D packed `ffn_{gate,up,down}_exps`, optional shared experts (`*_shexp` + sigmoid gate), optional QK-Norm (auto-detecting full-dim `OLMoE` vs per-head `Qwen3`/`Qwen3-MoE`), and both `NeoX` and `Norm` RoPE layouts.
@@ -104,7 +105,7 @@ python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 - [x] **Phase 1a (Buffered GGUF + Core Ops):** 4 MiB buffered GGUF parser (`643×` speedup) + verified `RMSNorm`, FP64-phase `RoPE NeoX`, `SwiGLU`, and online-softmax `GQA Decode` (`max_err=0.000000`)
 - [x] **Phase 1b (End-to-End Dense Inference):** `TransformerModel` GGUF loader (`Q4_0`/`Q4_1`/`Q8_0`/`Q6_K`/`F16`/`F32` dispatch, optional QKV biases, tied/untied LM head) + `emberlite_run` + OpenAI HTTP bridge — **`81.66 tok/s`** eager decode on `Qwen2.5-Coder-1.5B Q4_0`
 - [x] **Phase 1c (Zero-Sync MoE + Pinned-RAM Expert Offload):** GPU top-K router, 2D-grid indirect-indexed 3D-packed `*_exps` `__dp4a` GEMV, QK-Norm, optional shared experts, and automatic `--vram-budget-mb` Pinned-RAM expert DMA staging — **`127.68 tok/s`** (full VRAM) / **`21.16 tok/s`** (50% offload) / **`11.85 tok/s`** (100% expert offload, only `288 MiB` weight VRAM, 100% bit-exact) on `OLMoE-1B-7B`
-- [x] **Phase 2a (`Q4_K` / `Q5_K` `__dp4a` + 30B MoE Verified):** Fused `Q4_K` (`203.1 GB/s`, `cos=0.999993`) & `Q5_K` (`215.7 GB/s`, `cos=0.999999`) Dense/MoE/Embedding kernels — verified end-to-end on **`Qwen3-30B-A3B` (`Q4_K_S`, 16.25 GiB)** inside 12 GB VRAM (`9.5 GiB` VRAM + `7.1 GiB` Pinned RAM, 22/48L auto-offload) at **`9.39 tok/s`**
+- [x] **Phase 2a (`Q4_K` / `Q5_K` `__dp4a` + Global GPU LRU Expert Cache):** Fused `Q4_K` (`203.1 GB/s`) & `Q5_K` (`215.7 GB/s`) Dense/MoE kernels + O(1) Global GPU VRAM LRU Expert Cache (`84.7%` cold-start hit rate) — lifts **`Qwen3-30B-A3B` (`Q4_K_S`, 16.25 GiB)** on RTX 3060 12 GB from `9.39` → **`24.29 tok/s` (2.59× speedup, 100% bit-exact)**
 - [ ] **Phase 2b:** Sub-block parallel `Q4_K`/`Q6_K` `__dp4a` tuning (targeting 85%+ peak BW) + wide INT8 prefill GEMM
 - [ ] **Phase 3:** Full-layer decode **CUDA Graph** capture + FlashDecoding
 - [ ] **Phase 4:** Elastic KV cache (`cuMemMap` 2 MiB granules) + Q4 KV quantization + Pinned RAM embeddings
