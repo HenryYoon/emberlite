@@ -21,6 +21,12 @@ void launch_rope_neox_f32(float* q, float* k,
                           int pos, float freq_base = 1000000.0f,
                           cudaStream_t stream = nullptr);
 
+// Standard Llama/OLMoE/Mixtral interleaved RoPE in-place on Q and K
+void launch_rope_norm_f32(float* q, float* k,
+                          int n_heads, int n_kv_heads, int head_dim,
+                          int pos, float freq_base = 10000.0f,
+                          cudaStream_t stream = nullptr);
+
 // out[i] = silu(gate[i]) * up[i]
 void launch_swiglu_f32(const float* gate, const float* up, float* out,
                        int n, cudaStream_t stream = nullptr);
@@ -57,6 +63,32 @@ bool launch_embed_lookup(const void* embd_dev, uint32_t ggml_type,
 void launch_argmax_f32(const float* logits, int vocab_size, int* out_id,
                        cudaStream_t stream = nullptr);
 
+// Per-head in-place RMSNorm for QK-Norm (Qwen3 / Qwen3-MoE):
+//   x: [n_heads, head_dim], weight: [head_dim]
+void launch_rmsnorm_heads_f32(float* x, const float* weight,
+                              int n_heads, int head_dim, float eps = 1e-6f,
+                              cudaStream_t stream = nullptr);
+
+// MoE router: softmax over logits[n_experts] + top_k selection (+ optional renorm)
+void launch_moe_router_topk_f32(const float* logits, int n_experts, int top_k,
+                                bool norm_weights,
+                                int* out_ids, float* out_weights,
+                                cudaStream_t stream = nullptr);
+
+// MoE weighted reduction + residual add:
+//   dst[i] += sum_{k=0}^{top_k-1} weights[k] * expert_outs[k * hidden_dim + i]
+void launch_moe_weighted_accum_f32(float* dst,
+                                   const float* expert_outs,
+                                   const float* weights,
+                                   int top_k, int hidden_dim,
+                                   cudaStream_t stream = nullptr);
+
+// Optional shared-expert sigmoid gate (Qwen2-MoE):
+//   dst[i] += sigmoid(dot(xb, gate_w)) * shexp_out[i]
+void launch_sigmoid_gate_add_f32(float* dst, const float* shexp_out,
+                                 const float* xb, const float* gate_w,
+                                 int hidden_dim, cudaStream_t stream = nullptr);
+
 // CPU reference implementations for numerical parity tests
 void rmsnorm_cpu_ref(const float* x, const float* weight, float* y,
                      int dim, float eps = 1e-6f);
@@ -67,5 +99,7 @@ void swiglu_cpu_ref(const float* gate, const float* up, float* out, int n);
 void gqa_decode_cpu_ref(const float* q, const half* k_cache, const half* v_cache,
                         float* out, int n_heads, int n_kv_heads,
                         int head_dim, int seq_len);
+void moe_router_topk_cpu_ref(const float* logits, int n_experts, int top_k,
+                             bool norm_weights, int* out_ids, float* out_weights);
 
 }  // namespace emberlite

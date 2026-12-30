@@ -46,19 +46,19 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 | `RoPE NeoX (40Q/8KV, d=128, pos=4096, FP64 phase)` | 18.3 | `0.000000` | `1.0000000` | PASS |
 | `SwiGLU Fused (n=13824)` | 11.0 | `0.000000` | `1.0000000` | PASS |
 | `GQA Decode FP16 KV (seq=1024, online softmax)` | 272.3 | `0.000000` | `1.0000000` | PASS |
+| `MoE Router Softmax + Top-K (64E / top-8)` | 32.6 | `0.000000` | `ids=EXACT` | PASS |
 
 *(Baseline single-block-per-head GQA hits `15.8 GB/s` at `seq=8192` — establishing the exact baseline to beat with split-K FlashDecoding in Phase 3.)*
 
-### Phase 1b End-to-End LLM Inference (`emberlite_run`, `sm_86`)
+### Phase 1b / 1c End-to-End Dense & MoE LLM Inference (`emberlite_run`, `sm_86`)
 
-Verified on real `Qwen2.5-Coder-1.5B-Instruct` (`qwen2.5-coder-1.5b-instruct-q4_0.gguf`, 28L, `H=1536`, `F=8960`, `12Q/2KV`, `d=128`, `V=151936`, `Q4_0` weights + `Q6_K` LM head + `F32` norms/QKV biases):
+| Model | Arch / Quant | Active / Total | Weights + KV | Prefill | Decode (Eager) |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| `Qwen2.5-Coder-1.5B-Instruct` | `qwen2` Dense (`Q4_0` + `Q6_K`) | 1.5B / 1.5B | `1011 + 56 MiB` | `46.75 tok/s` | **`81.66 tok/s`** |
+| `OLMoE-1B-7B-0924-Instruct` | `olmoe` **MoE 64E/top-8** (`Q4_0`+`Q4_1`+`Q6_K`, QK-Norm) | **1.3B / 6.9B** | `3760 + 256 MiB` | `76.43 tok/s` | **`102.29 tok/s`** |
 
-| Metric | Value (RTX 3060 12 GB, Eager Launch) |
-| :--- | ---: |
-| Model Load (GGUF → VRAM) | `6.7 s` (`1011.2 MiB` weights + `56.0 MiB` FP16 KV @ 2048 ctx) |
-| Prefill (`35 tok`) | **`46.75 tok/s`** (`748.7 ms`) |
-| Autoregressive Decode (`128 tok`) | **`81.66 tok/s`** (`1555.2 ms`, uncaptured eager kernels) |
-| Output Quality | Coherent Python `quicksort` with docstring on first run |
+- **Zero-sync GPU MoE execution:** Router softmax + top-K runs on-GPU (`32.6 us`), followed by 2D-grid indirect-indexed expert GEMV (`grid = (row_blocks, top_k)`) over 3D-packed `*_exps` GGUF tensors — **zero CPU-GPU syncs per layer**, ready for CUDA Graph capture.
+- **Broad MoE compatibility:** Supports 3D packed `ffn_{gate,up,down}_exps`, optional shared experts (`*_shexp` + sigmoid gate), optional QK-Norm (auto-detecting full-dim `OLMoE` vs per-head `Qwen3`/`Qwen3-MoE`), and both `NeoX` and `Norm` RoPE layouts.
 
 ---
 
@@ -89,7 +89,8 @@ python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 
 - [x] **Phase 0 (Foundation):** `sm_86` CUDA 12.9 toolchain, GGUF v2/v3 header parser, fused `Q4_0 × Q8_1 __dp4a` GEMV hitting **90.6% peak VRAM bandwidth**
 - [x] **Phase 1a (Buffered GGUF + Core Ops):** 4 MiB buffered GGUF parser (`643×` speedup) + verified `RMSNorm`, FP64-phase `RoPE NeoX`, `SwiGLU`, and online-softmax `GQA Decode` (`max_err=0.000000`)
-- [x] **Phase 1b (End-to-End Inference):** `TransformerModel` GGUF loader (`Q4_0`/`Q8_0`/`Q6_K`/`F16`/`F32` dispatch, optional QKV biases, tied/untied LM head) + `emberlite_run` + OpenAI HTTP bridge — **`81.66 tok/s`** eager decode on `Qwen2.5-Coder-1.5B Q4_0`
+- [x] **Phase 1b (End-to-End Dense Inference):** `TransformerModel` GGUF loader (`Q4_0`/`Q4_1`/`Q8_0`/`Q6_K`/`F16`/`F32` dispatch, optional QKV biases, tied/untied LM head) + `emberlite_run` + OpenAI HTTP bridge — **`81.66 tok/s`** eager decode on `Qwen2.5-Coder-1.5B Q4_0`
+- [x] **Phase 1c (Zero-Sync MoE Support):** GPU top-K router, 2D-grid indirect-indexed 3D-packed `*_exps` `__dp4a` GEMV, QK-Norm (per-head & full-dim), optional shared experts, and `NeoX`/`Norm` RoPE — **`102.29 tok/s`** eager decode on `OLMoE-1B-7B` (6.9B total / 1.3B active, 64E/top-8)
 - [ ] **Phase 2:** Fused `Q4_K` / `Q6_K` `__dp4a` GEMV + wide INT8 prefill GEMM
 - [ ] **Phase 3:** Full-layer decode **CUDA Graph** capture + FlashDecoding
 - [ ] **Phase 4:** Elastic KV cache (`cuMemMap` 2 MiB granules) + Q4 KV quantization + Pinned RAM embeddings

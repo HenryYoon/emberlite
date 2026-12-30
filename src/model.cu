@@ -39,6 +39,21 @@ bool get_meta_float(const std::unordered_map<std::string, std::string>& meta,
     }
 }
 
+bool get_meta_bool(const std::unordered_map<std::string, std::string>& meta,
+                   const std::string& key, bool& out) {
+    auto it = meta.find(key);
+    if (it == meta.end()) return false;
+    if (it->second == "true" || it->second == "1") {
+        out = true;
+        return true;
+    }
+    if (it->second == "false" || it->second == "0") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
 bool load_tensor_to_gpu(FILE* fp,
                         uint64_t data_offset,
                         const GgufTensorInfo& info,
@@ -85,12 +100,21 @@ bool load_tensor_to_gpu(FILE* fp,
     dst.data = d_ptr;
     dst.type = info.type;
     dst.n_bytes = n_bytes;
-    if (info.n_dims >= 2) {
+    if (info.n_dims >= 3) {
         dst.cols = static_cast<int>(info.dims[0]);
         dst.rows = static_cast<int>(info.dims[1]);
+        dst.slices = static_cast<int>(info.dims[2]);
+        dst.slice_bytes = static_cast<size_t>(n_bytes / static_cast<uint64_t>(dst.slices));
+    } else if (info.n_dims == 2) {
+        dst.cols = static_cast<int>(info.dims[0]);
+        dst.rows = static_cast<int>(info.dims[1]);
+        dst.slices = 1;
+        dst.slice_bytes = static_cast<size_t>(n_bytes);
     } else {
         dst.rows = static_cast<int>(info.dims[0]);
         dst.cols = 1;
+        dst.slices = 1;
+        dst.slice_bytes = static_cast<size_t>(n_bytes);
     }
     return true;
 }
@@ -101,6 +125,7 @@ void free_tensor(DeviceTensor& t) {
         t.data = nullptr;
     }
     t.n_bytes = 0;
+    t.slice_bytes = 0;
 }
 
 }  // namespace
@@ -133,10 +158,20 @@ void TransformerModel::free_all() {
         free_tensor(L.bq);
         free_tensor(L.bk);
         free_tensor(L.bv);
+        free_tensor(L.q_norm);
+        free_tensor(L.k_norm);
         free_tensor(L.ffn_norm);
         free_tensor(L.w_gate);
         free_tensor(L.w_up);
         free_tensor(L.w_down);
+        free_tensor(L.moe_router);
+        free_tensor(L.moe_gate_exps);
+        free_tensor(L.moe_up_exps);
+        free_tensor(L.moe_down_exps);
+        free_tensor(L.shexp_gate_inp);
+        free_tensor(L.shexp_gate);
+        free_tensor(L.shexp_up);
+        free_tensor(L.shexp_down);
     }
     layers_.clear();
 
@@ -168,6 +203,13 @@ void TransformerModel::free_all() {
     safe_free(d_logits_);
     safe_free(d_x_q8_);
     safe_free(d_argmax_);
+    safe_free(d_router_logits_);
+    safe_free(d_expert_ids_);
+    safe_free(d_expert_weights_);
+    safe_free(d_moe_gate_);
+    safe_free(d_moe_up_);
+    safe_free(d_moe_act_);
+    safe_free(d_moe_down_);
 
     loaded_ = false;
     tied_embeddings_ = false;
@@ -188,6 +230,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
         err = "GGUF missing general.architecture";
         return false;
     }
+    cfg_ = ModelConfig{};
     cfg_.arch = arch_it->second;
     auto name_it = gguf.meta_summary.find("general.name");
     cfg_.name = (name_it != gguf.meta_summary.end()) ? name_it->second : gguf_path;
@@ -195,11 +238,34 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     const std::string p = cfg_.arch + ".";
     if (!get_meta_int(gguf.meta_summary, p + "block_count", cfg_.n_layers) ||
         !get_meta_int(gguf.meta_summary, p + "embedding_length", cfg_.hidden_dim) ||
-        !get_meta_int(gguf.meta_summary, p + "feed_forward_length", cfg_.ffn_dim) ||
         !get_meta_int(gguf.meta_summary, p + "attention.head_count", cfg_.n_heads)) {
         err = "GGUF missing required architecture metadata for arch=" + cfg_.arch;
         return false;
     }
+
+    get_meta_int(gguf.meta_summary, p + "feed_forward_length", cfg_.ffn_dim);
+    get_meta_int(gguf.meta_summary, p + "expert_count", cfg_.n_experts);
+    get_meta_int(gguf.meta_summary, p + "expert_used_count", cfg_.n_experts_used);
+    if (!get_meta_int(gguf.meta_summary, p + "expert_feed_forward_length", cfg_.moe_ffn_dim)) {
+        cfg_.moe_ffn_dim = cfg_.ffn_dim;
+    }
+    if (cfg_.ffn_dim == 0) {
+        cfg_.ffn_dim = cfg_.moe_ffn_dim;
+    }
+    get_meta_int(gguf.meta_summary, p + "expert_shared_feed_forward_length", cfg_.shexp_ffn_dim);
+
+    // Default top-k weight renormalization by architecture unless explicitly specified in GGUF
+    if (!get_meta_bool(gguf.meta_summary, p + "expert_weights_norm", cfg_.moe_norm_topk)) {
+        cfg_.moe_norm_topk = (cfg_.arch == "qwen3moe" || cfg_.arch == "mixtral");
+    }
+
+    // Default RoPE layout by architecture: Qwen/OLMoE/NeoX/Gemma/Phi3 use half-split NeoX;
+    // Llama/Mixtral/DeepSeek use standard interleaved pairs.
+    cfg_.rope_neox = (cfg_.arch == "qwen2" || cfg_.arch == "qwen2moe" ||
+                      cfg_.arch == "qwen3" || cfg_.arch == "qwen3moe" ||
+                      cfg_.arch == "olmoe" || cfg_.arch == "olmo2" ||
+                      cfg_.arch == "gptneox" || cfg_.arch == "gemma" ||
+                      cfg_.arch == "gemma2" || cfg_.arch == "phi3");
 
     if (!get_meta_int(gguf.meta_summary, p + "attention.head_count_kv", cfg_.n_kv_heads)) {
         cfg_.n_kv_heads = cfg_.n_heads;
@@ -284,6 +350,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const std::string bp = "blk." + std::to_string(l) + ".";
         LayerWeights& L = layers_[l];
+
         if (!load_req(bp + "attn_norm.weight", L.attn_norm) ||
             !load_req(bp + "attn_q.weight", L.wq) ||
             !load_req(bp + "attn_k.weight", L.wk) ||
@@ -292,13 +359,42 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
             !load_opt(bp + "attn_q.bias", L.bq) ||
             !load_opt(bp + "attn_k.bias", L.bk) ||
             !load_opt(bp + "attn_v.bias", L.bv) ||
-            !load_req(bp + "ffn_norm.weight", L.ffn_norm) ||
-            !load_req(bp + "ffn_gate.weight", L.w_gate) ||
-            !load_req(bp + "ffn_up.weight", L.w_up) ||
-            !load_req(bp + "ffn_down.weight", L.w_down)) {
+            !load_opt(bp + "attn_q_norm.weight", L.q_norm) ||
+            !load_opt(bp + "attn_k_norm.weight", L.k_norm) ||
+            !load_req(bp + "ffn_norm.weight", L.ffn_norm)) {
             fclose(fp);
             free_all();
             return false;
+        }
+
+        if (tmap.count(bp + "ffn_gate_exps.weight")) {
+            L.is_moe = true;
+            if (!load_req(bp + "ffn_gate_inp.weight", L.moe_router) ||
+                !load_req(bp + "ffn_gate_exps.weight", L.moe_gate_exps) ||
+                !load_req(bp + "ffn_up_exps.weight", L.moe_up_exps) ||
+                !load_req(bp + "ffn_down_exps.weight", L.moe_down_exps) ||
+                !load_opt(bp + "ffn_gate_inp_shexp.weight", L.shexp_gate_inp) ||
+                !load_opt(bp + "ffn_gate_shexp.weight", L.shexp_gate) ||
+                !load_opt(bp + "ffn_up_shexp.weight", L.shexp_up) ||
+                !load_opt(bp + "ffn_down_shexp.weight", L.shexp_down)) {
+                fclose(fp);
+                free_all();
+                return false;
+            }
+            if (cfg_.n_experts == 0) cfg_.n_experts = L.moe_gate_exps.slices;
+            if (cfg_.moe_ffn_dim == 0) cfg_.moe_ffn_dim = L.moe_gate_exps.rows;
+            if (L.shexp_gate.data && cfg_.shexp_ffn_dim == 0) {
+                cfg_.shexp_ffn_dim = L.shexp_gate.rows;
+            }
+        } else {
+            L.is_moe = false;
+            if (!load_req(bp + "ffn_gate.weight", L.w_gate) ||
+                !load_req(bp + "ffn_up.weight", L.w_up) ||
+                !load_req(bp + "ffn_down.weight", L.w_down)) {
+                fclose(fp);
+                free_all();
+                return false;
+            }
         }
     }
     fclose(fp);
@@ -318,7 +414,9 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     // Allocate device scratch buffers
     const int q_dim = cfg_.n_heads * cfg_.head_dim;
     const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
-    const int max_k = std::max({cfg_.hidden_dim, cfg_.ffn_dim, q_dim});
+    const int dense_ffn = std::max(cfg_.ffn_dim, cfg_.shexp_ffn_dim);
+    const int moe_total_ffn = cfg_.n_experts_used * cfg_.moe_ffn_dim;
+    const int max_k = std::max({cfg_.hidden_dim, dense_ffn, q_dim, moe_total_ffn});
 
     CUDA_CHECK(cudaMalloc(&d_x_, cfg_.hidden_dim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_xb_, cfg_.hidden_dim * sizeof(float)));
@@ -327,12 +425,23 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     CUDA_CHECK(cudaMalloc(&d_k_, kv_dim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_v_, kv_dim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_att_, q_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_gate_, cfg_.ffn_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_up_, cfg_.ffn_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_ffn_act_, cfg_.ffn_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gate_, std::max(1, dense_ffn) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_up_, std::max(1, dense_ffn) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ffn_act_, std::max(1, dense_ffn) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_logits_, cfg_.vocab_size * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_x_q8_, (max_k / QK8_1) * sizeof(block_q8_1)));
     CUDA_CHECK(cudaMalloc(&d_argmax_, sizeof(int)));
+
+    if (cfg_.n_experts > 0) {
+        CUDA_CHECK(cudaMalloc(&d_router_logits_, cfg_.n_experts * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_expert_ids_, cfg_.n_experts_used * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_expert_weights_, cfg_.n_experts_used * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_moe_gate_, moe_total_ffn * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_moe_up_, moe_total_ffn * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_moe_act_, moe_total_ffn * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_moe_down_,
+                              static_cast<size_t>(cfg_.n_experts_used) * cfg_.hidden_dim * sizeof(float)));
+    }
 
     CUDA_CHECK(cudaStreamCreate(&stream_));
     loaded_ = true;
@@ -371,9 +480,34 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
         if (L.bk.data) launch_add_f32(d_k_, static_cast<const float*>(L.bk.data), kv_dim, stream_);
         if (L.bv.data) launch_add_f32(d_v_, static_cast<const float*>(L.bv.data), kv_dim, stream_);
 
-        // RoPE NeoX in-place on Q and K
-        launch_rope_neox_f32(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
-                             cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
+        // Optional QK-Norm (auto-detects per-head [head_dim] vs full-vector [q_dim/kv_dim])
+        if (L.q_norm.data) {
+            if (L.q_norm.rows == cfg_.head_dim) {
+                launch_rmsnorm_heads_f32(d_q_, static_cast<const float*>(L.q_norm.data),
+                                         cfg_.n_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+            } else {
+                launch_rmsnorm_f32(d_q_, static_cast<const float*>(L.q_norm.data),
+                                   d_q_, q_dim, cfg_.rms_eps, stream_);
+            }
+        }
+        if (L.k_norm.data) {
+            if (L.k_norm.rows == cfg_.head_dim) {
+                launch_rmsnorm_heads_f32(d_k_, static_cast<const float*>(L.k_norm.data),
+                                         cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+            } else {
+                launch_rmsnorm_f32(d_k_, static_cast<const float*>(L.k_norm.data),
+                                   d_k_, kv_dim, cfg_.rms_eps, stream_);
+            }
+        }
+
+        // RoPE in-place on Q and K (NeoX half-split vs standard interleaved)
+        if (cfg_.rope_neox) {
+            launch_rope_neox_f32(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
+                                 cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
+        } else {
+            launch_rope_norm_f32(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
+                                 cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
+        }
 
         // Append K, V to FP16 KV cache
         launch_kv_cache_write_f16(d_k_, d_v_, k_cache_[l], v_cache_[l],
@@ -392,14 +526,59 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
         launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.ffn_norm.data),
                            d_xb_, H, cfg_.rms_eps, stream_);
 
-        // SwiGLU FFN: w_down(silu(w_gate(xb)) * w_up(xb))
-        launch_gemv_dispatch(L.w_gate.data, L.w_gate.type, d_xb_, d_x_q8_, d_gate_, F, H, stream_);
-        launch_gemv_dispatch(L.w_up.data, L.w_up.type, d_xb_, d_x_q8_, d_up_, F, H, stream_);
-        launch_swiglu_f32(d_gate_, d_up_, d_ffn_act_, F, stream_);
-        launch_gemv_dispatch(L.w_down.data, L.w_down.type, d_ffn_act_, d_x_q8_, d_xb2_, H, F, stream_);
+        if (L.is_moe) {
+            const int E = cfg_.n_experts;
+            const int K_used = cfg_.n_experts_used;
+            const int M_ffn = cfg_.moe_ffn_dim;
 
-        // Residual
-        launch_add_f32(d_x_, d_xb2_, H, stream_);
+            // 1. Router logits [n_experts] + GPU top-k selection (zero host sync!)
+            launch_gemv_dispatch(L.moe_router.data, L.moe_router.type,
+                                 d_xb_, d_x_q8_, d_router_logits_, E, H, stream_);
+            launch_moe_router_topk_f32(d_router_logits_, E, K_used, cfg_.moe_norm_topk,
+                                       d_expert_ids_, d_expert_weights_, stream_);
+
+            // 2. All top_k active experts in single 2D-grid launches
+            launch_moe_gemv_dispatch(L.moe_gate_exps.data, L.moe_gate_exps.type,
+                                     L.moe_gate_exps.slice_bytes, d_expert_ids_, K_used,
+                                     d_xb_, 0, d_x_q8_, d_moe_gate_, M_ffn, H, stream_);
+            launch_moe_gemv_dispatch(L.moe_up_exps.data, L.moe_up_exps.type,
+                                     L.moe_up_exps.slice_bytes, d_expert_ids_, K_used,
+                                     d_xb_, 0, d_x_q8_, d_moe_up_, M_ffn, H, stream_);
+            launch_swiglu_f32(d_moe_gate_, d_moe_up_, d_moe_act_, K_used * M_ffn, stream_);
+            launch_moe_gemv_dispatch(L.moe_down_exps.data, L.moe_down_exps.type,
+                                     L.moe_down_exps.slice_bytes, d_expert_ids_, K_used,
+                                     d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
+
+            // 3. Weighted reduction + residual add into d_x_
+            launch_moe_weighted_accum_f32(d_x_, d_moe_down_, d_expert_weights_,
+                                          K_used, H, stream_);
+
+            // 4. Optional shared expert (Qwen2-MoE / DeepSeek-MoE)
+            if (L.shexp_gate.data) {
+                const int SF = cfg_.shexp_ffn_dim;
+                launch_gemv_dispatch(L.shexp_gate.data, L.shexp_gate.type,
+                                     d_xb_, d_x_q8_, d_gate_, SF, H, stream_);
+                launch_gemv_dispatch(L.shexp_up.data, L.shexp_up.type,
+                                     d_xb_, d_x_q8_, d_up_, SF, H, stream_);
+                launch_swiglu_f32(d_gate_, d_up_, d_ffn_act_, SF, stream_);
+                launch_gemv_dispatch(L.shexp_down.data, L.shexp_down.type,
+                                     d_ffn_act_, d_x_q8_, d_xb2_, H, SF, stream_);
+                if (L.shexp_gate_inp.data) {
+                    launch_sigmoid_gate_add_f32(d_x_, d_xb2_, d_xb_,
+                                                static_cast<const float*>(L.shexp_gate_inp.data),
+                                                H, stream_);
+                } else {
+                    launch_add_f32(d_x_, d_xb2_, H, stream_);
+                }
+            }
+        } else {
+            // Dense SwiGLU FFN: w_down(silu(w_gate(xb)) * w_up(xb))
+            launch_gemv_dispatch(L.w_gate.data, L.w_gate.type, d_xb_, d_x_q8_, d_gate_, F, H, stream_);
+            launch_gemv_dispatch(L.w_up.data, L.w_up.type, d_xb_, d_x_q8_, d_up_, F, H, stream_);
+            launch_swiglu_f32(d_gate_, d_up_, d_ffn_act_, F, stream_);
+            launch_gemv_dispatch(L.w_down.data, L.w_down.type, d_ffn_act_, d_x_q8_, d_xb2_, H, F, stream_);
+            launch_add_f32(d_x_, d_xb2_, H, stream_);
+        }
     }
 
     if (!compute_logits) return;

@@ -32,7 +32,26 @@ def ensure_tokenizer(tok_path: Path) -> Tokenizer:
     return Tokenizer.from_file(str(tok_path))
 
 
-def format_chatml(messages: list[dict]) -> str:
+def format_prompt(messages: list[dict], template: str) -> str:
+    if template == "olmoe":
+        parts = ["<|endoftext|>"]
+        for m in messages:
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(
+                    c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"
+                )
+            if role == "system":
+                parts.append(f"<|user|>\n{content}\n")
+            elif role == "user":
+                parts.append(f"<|user|>\n{content}\n")
+            elif role == "assistant":
+                parts.append(f"<|assistant|>\n{content}<|endoftext|>\n")
+        parts.append("<|assistant|>\n")
+        return "".join(parts)
+
+    # Default: Qwen2.5 / Qwen3 ChatML
     parts = []
     has_system = any(m.get("role") == "system" for m in messages)
     if not has_system:
@@ -50,13 +69,13 @@ def format_chatml(messages: list[dict]) -> str:
 
 
 class EmberliteWorker:
-    def __init__(self, bin_path: str, model_path: str, max_ctx: int, use_wsl: bool):
+    def __init__(self, bin_path: str, model_path: str, max_ctx: int, eos_csv: str, use_wsl: bool):
         cmd = (
             ["wsl", "-d", "Ubuntu-22.04", "--", bin_path]
             if use_wsl
             else [bin_path]
         )
-        cmd += ["--model", model_path, "--max-ctx", str(max_ctx), "--serve-stdio"]
+        cmd += ["--model", model_path, "--max-ctx", str(max_ctx), "--eos", eos_csv, "--serve-stdio"]
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -102,7 +121,7 @@ class EmberliteWorker:
             self.proc.terminate()
 
 
-def run_openai_server(worker: EmberliteWorker, tok: Tokenizer, host: str, port: int, model_id: str):
+def run_openai_server(worker: EmberliteWorker, tok: Tokenizer, host: str, port: int, model_id: str, template: str):
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, obj: dict):
             body = json.dumps(obj).encode("utf-8")
@@ -143,7 +162,7 @@ def run_openai_server(worker: EmberliteWorker, tok: Tokenizer, host: str, port: 
             max_tokens = int(req.get("max_tokens") or 512)
             stream = bool(req.get("stream", False))
 
-            prompt_str = format_chatml(messages)
+            prompt_str = format_prompt(messages, template)
             prompt_ids = tok.encode(prompt_str, add_special_tokens=False).ids
             gen_ids, stats = worker.generate(prompt_ids, max_tokens)
             text = tok.decode(gen_ids, skip_special_tokens=True)
@@ -223,16 +242,18 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=19125)
     ap.add_argument("--model-id", default="emberlite-qwen2.5-coder-1.5b-q4_0")
+    ap.add_argument("--chat-template", default="chatml", choices=["chatml", "olmoe"])
+    ap.add_argument("--eos", default="151645,151643")
     args = ap.parse_args()
 
     use_wsl = os.name == "nt"
     tok = ensure_tokenizer(Path(args.tokenizer))
-    worker = EmberliteWorker(args.bin, args.model, args.max_ctx, use_wsl)
+    worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos, use_wsl)
     try:
         if args.serve:
-            run_openai_server(worker, tok, args.host, args.port, args.model_id)
+            run_openai_server(worker, tok, args.host, args.port, args.model_id, args.chat_template)
         else:
-            prompt_str = format_chatml([{"role": "user", "content": args.prompt}])
+            prompt_str = format_prompt([{"role": "user", "content": args.prompt}], args.chat_template)
             prompt_ids = tok.encode(prompt_str, add_special_tokens=False).ids
             gen_ids, stats = worker.generate(prompt_ids, args.max_gen)
             text = tok.decode(gen_ids, skip_special_tokens=True)

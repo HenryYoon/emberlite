@@ -23,6 +23,14 @@ struct ModelConfig {
     int max_seq_len = 2048;
     float rms_eps = 1e-6f;
     float rope_freq_base = 1000000.0f;
+    bool rope_neox = true;
+
+    // Mixture-of-Experts (MoE) configuration (0 = dense model)
+    int n_experts = 0;
+    int n_experts_used = 0;
+    int moe_ffn_dim = 0;
+    int shexp_ffn_dim = 0;
+    bool moe_norm_topk = false;
 };
 
 struct DeviceTensor {
@@ -31,6 +39,8 @@ struct DeviceTensor {
     uint64_t n_bytes = 0;
     int rows = 0;
     int cols = 0;
+    int slices = 1;
+    size_t slice_bytes = 0;
 };
 
 struct LayerWeights {
@@ -39,13 +49,31 @@ struct LayerWeights {
     DeviceTensor wk;
     DeviceTensor wv;
     DeviceTensor wo;
-    DeviceTensor bq;  // optional (Qwen2/2.5)
-    DeviceTensor bk;  // optional
-    DeviceTensor bv;  // optional
+    DeviceTensor bq;      // optional (Qwen2/2.5)
+    DeviceTensor bk;      // optional
+    DeviceTensor bv;      // optional
+    DeviceTensor q_norm;  // optional QK-Norm (OLMoE full-dim, Qwen3/Qwen3-MoE per-head)
+    DeviceTensor k_norm;  // optional QK-Norm
+
     DeviceTensor ffn_norm;
+
+    // Dense FFN weights (used when !is_moe)
     DeviceTensor w_gate;
     DeviceTensor w_up;
     DeviceTensor w_down;
+
+    // MoE FFN weights (3D packed *_exps, used when is_moe)
+    bool is_moe = false;
+    DeviceTensor moe_router;     // ffn_gate_inp.weight [hidden_dim, n_experts]
+    DeviceTensor moe_gate_exps;  // ffn_gate_exps.weight [hidden_dim, moe_ffn_dim, n_experts]
+    DeviceTensor moe_up_exps;    // ffn_up_exps.weight [hidden_dim, moe_ffn_dim, n_experts]
+    DeviceTensor moe_down_exps;  // ffn_down_exps.weight [moe_ffn_dim, hidden_dim, n_experts]
+
+    // Optional Shared Expert (Qwen2-MoE / DeepSeek-MoE)
+    DeviceTensor shexp_gate_inp;
+    DeviceTensor shexp_gate;
+    DeviceTensor shexp_up;
+    DeviceTensor shexp_down;
 };
 
 class TransformerModel {
@@ -86,7 +114,7 @@ private:
     std::vector<half*> k_cache_;
     std::vector<half*> v_cache_;
 
-    // Device scratch buffers
+    // Device scratch buffers (dense + shared)
     float* d_x_ = nullptr;
     float* d_xb_ = nullptr;
     float* d_xb2_ = nullptr;
@@ -100,6 +128,15 @@ private:
     float* d_logits_ = nullptr;
     block_q8_1* d_x_q8_ = nullptr;
     int* d_argmax_ = nullptr;
+
+    // Device scratch buffers (MoE)
+    float* d_router_logits_ = nullptr;
+    int* d_expert_ids_ = nullptr;
+    float* d_expert_weights_ = nullptr;
+    float* d_moe_gate_ = nullptr;
+    float* d_moe_up_ = nullptr;
+    float* d_moe_act_ = nullptr;
+    float* d_moe_down_ = nullptr;
 
     cudaStream_t stream_ = nullptr;
 };

@@ -135,6 +135,51 @@ void launch_rope_neox_f32(float* q, float* k,
         q, k, n_heads, n_kv_heads, head_dim, pos, freq_base);
 }
 
+__global__ void rope_norm_f32_kernel(float* __restrict__ q,
+                                     float* __restrict__ k,
+                                     int n_heads, int n_kv_heads,
+                                     int head_dim, int pos, float freq_base) {
+    const int head = blockIdx.x;
+    const int half_dim = head_dim >> 1;
+    const int i = threadIdx.x;
+    if (i >= half_dim) return;
+
+    const double inv_freq = pow(static_cast<double>(freq_base),
+                                -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
+    const double angle = static_cast<double>(pos) * inv_freq;
+    double sd, cd;
+    sincos(angle, &sd, &cd);
+    const float s = static_cast<float>(sd);
+    const float c = static_cast<float>(cd);
+
+    if (head < n_heads) {
+        float* qh = q + static_cast<size_t>(head) * head_dim;
+        const float q0 = qh[2 * i];
+        const float q1 = qh[2 * i + 1];
+        qh[2 * i] = q0 * c - q1 * s;
+        qh[2 * i + 1] = q0 * s + q1 * c;
+    } else {
+        const int kv_h = head - n_heads;
+        if (kv_h < n_kv_heads) {
+            float* kh = k + static_cast<size_t>(kv_h) * head_dim;
+            const float k0 = kh[2 * i];
+            const float k1 = kh[2 * i + 1];
+            kh[2 * i] = k0 * c - k1 * s;
+            kh[2 * i + 1] = k0 * s + k1 * c;
+        }
+    }
+}
+
+void launch_rope_norm_f32(float* q, float* k,
+                          int n_heads, int n_kv_heads, int head_dim,
+                          int pos, float freq_base, cudaStream_t stream) {
+    const int total_heads = n_heads + n_kv_heads;
+    const int half_dim = head_dim >> 1;
+    const int threads = ((half_dim + 31) / 32) * 32;
+    rope_norm_f32_kernel<<<total_heads, threads, 0, stream>>>(
+        q, k, n_heads, n_kv_heads, head_dim, pos, freq_base);
+}
+
 // =============================================================================
 // 3. Fused SwiGLU (vectorized float4)
 // =============================================================================
@@ -350,6 +395,17 @@ __global__ void embed_q4_0_kernel(const block_q4_0* __restrict__ w, int token_id
     out[b * 32 + j + 16] = static_cast<float>(static_cast<int>(q >> 4) - 8) * d;
 }
 
+__global__ void embed_q4_1_kernel(const block_q4_1* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
+    const int b = blockIdx.x;
+    const int j = threadIdx.x;  // 0..15
+    if (b >= nb || j >= 16) return;
+    const block_q4_1* blk = w + static_cast<size_t>(token_id) * nb + b;
+    const float2 dm = __half22float2(blk->dm);
+    const uint8_t q = blk->qs[j];
+    out[b * 32 + j] = fmaf(static_cast<float>(q & 0x0F), dm.x, dm.y);
+    out[b * 32 + j + 16] = fmaf(static_cast<float>(q >> 4), dm.x, dm.y);
+}
+
 __global__ void embed_q8_0_kernel(const block_q8_0* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
     const int b = blockIdx.x;
     const int j = threadIdx.x;  // 0..31
@@ -400,6 +456,10 @@ bool launch_embed_lookup(const void* embd_dev, uint32_t ggml_type,
             embed_q4_0_kernel<<<hidden_dim / QK4_0, 16, 0, stream>>>(
                 static_cast<const block_q4_0*>(embd_dev), token_id, hidden_dim / QK4_0, out);
             return true;
+        case 3:
+            embed_q4_1_kernel<<<hidden_dim / QK4_0, 16, 0, stream>>>(
+                static_cast<const block_q4_1*>(embd_dev), token_id, hidden_dim / QK4_0, out);
+            return true;
         case 8:
             embed_q8_0_kernel<<<hidden_dim / QK8_0, 32, 0, stream>>>(
                 static_cast<const block_q8_0*>(embd_dev), token_id, hidden_dim / QK8_0, out);
@@ -441,6 +501,176 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits, int n, int* 
 
 void launch_argmax_f32(const float* logits, int vocab_size, int* out_id, cudaStream_t stream) {
     argmax_f32_kernel<<<1, 256, 0, stream>>>(logits, vocab_size, out_id);
+}
+
+// =============================================================================
+// 6. MoE & QK-Norm Kernels
+// =============================================================================
+
+__global__ void rmsnorm_heads_f32_kernel(float* __restrict__ x,
+                                         const float* __restrict__ weight,
+                                         int head_dim, float eps) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    float* xh = x + static_cast<size_t>(h) * head_dim;
+
+    float sum_sq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        const float v = xh[d];
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+
+    __shared__ float sm[8];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    sum_sq = warp_sum(sum_sq);
+    if (lane == 0) sm[wid] = sum_sq;
+    __syncthreads();
+
+    const int n_warps = blockDim.x >> 5;
+    float total = 0.0f;
+    if (wid == 0) {
+        total = (lane < n_warps) ? sm[lane] : 0.0f;
+        total = warp_sum(total);
+        if (lane == 0) sm[0] = rsqrtf(total / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = sm[0];
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        xh[d] = xh[d] * inv_rms * weight[d];
+    }
+}
+
+void launch_rmsnorm_heads_f32(float* x, const float* weight,
+                              int n_heads, int head_dim, float eps,
+                              cudaStream_t stream) {
+    const int threads = (head_dim <= 64) ? 64 : 128;
+    rmsnorm_heads_f32_kernel<<<n_heads, threads, 0, stream>>>(x, weight, head_dim, eps);
+}
+
+__global__ void moe_router_topk_f32_kernel(const float* __restrict__ logits,
+                                           int n_experts, int top_k,
+                                           bool norm_weights,
+                                           int* __restrict__ out_ids,
+                                           float* __restrict__ out_weights) {
+    // Supports up to 256 experts in shared memory using a single warp (32 threads).
+    __shared__ float probs[256];
+    const int lane = threadIdx.x;
+
+    float local_max = -FLT_MAX;
+    for (int e = lane; e < n_experts; e += 32) {
+        local_max = fmaxf(local_max, logits[e]);
+    }
+    // Warp-wide max
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+    }
+
+    float local_sum = 0.0f;
+    for (int e = lane; e < n_experts; e += 32) {
+        const float p = expf(logits[e] - local_max);
+        probs[e] = p;
+        local_sum += p;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+    }
+
+    const float inv_sum = 1.0f / local_sum;
+    for (int e = lane; e < n_experts; e += 32) {
+        probs[e] *= inv_sum;
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        float w_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int best_e = 0;
+            float best_p = -1.0f;
+            for (int e = 0; e < n_experts; ++e) {
+                if (probs[e] > best_p) {
+                    best_p = probs[e];
+                    best_e = e;
+                }
+            }
+            out_ids[k] = best_e;
+            out_weights[k] = best_p;
+            w_sum += best_p;
+            probs[best_e] = -1.0f;
+        }
+        if (norm_weights && w_sum > 0.0f) {
+            const float inv_w = 1.0f / w_sum;
+            for (int k = 0; k < top_k; ++k) {
+                out_weights[k] *= inv_w;
+            }
+        }
+    }
+}
+
+void launch_moe_router_topk_f32(const float* logits, int n_experts, int top_k,
+                                bool norm_weights,
+                                int* out_ids, float* out_weights,
+                                cudaStream_t stream) {
+    moe_router_topk_f32_kernel<<<1, 32, 0, stream>>>(
+        logits, n_experts, top_k, norm_weights, out_ids, out_weights);
+}
+
+__global__ void moe_weighted_accum_f32_kernel(float* __restrict__ dst,
+                                              const float* __restrict__ expert_outs,
+                                              const float* __restrict__ weights,
+                                              int top_k, int hidden_dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden_dim) return;
+    float acc = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        acc = fmaf(weights[k], expert_outs[static_cast<size_t>(k) * hidden_dim + i], acc);
+    }
+    dst[i] += acc;
+}
+
+void launch_moe_weighted_accum_f32(float* dst,
+                                   const float* expert_outs,
+                                   const float* weights,
+                                   int top_k, int hidden_dim,
+                                   cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    moe_weighted_accum_f32_kernel<<<(hidden_dim + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        dst, expert_outs, weights, top_k, hidden_dim);
+}
+
+__global__ void sigmoid_gate_add_f32_kernel(float* __restrict__ dst,
+                                            const float* __restrict__ shexp_out,
+                                            const float* __restrict__ xb,
+                                            const float* __restrict__ gate_w,
+                                            int hidden_dim) {
+    __shared__ float sm[8];
+    const int tid = threadIdx.x;
+    float dot = 0.0f;
+    for (int i = tid; i < hidden_dim; i += blockDim.x) {
+        dot = fmaf(xb[i], gate_w[i], dot);
+    }
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    dot = warp_sum(dot);
+    if (lane == 0) sm[wid] = dot;
+    __syncthreads();
+    if (wid == 0) {
+        float total = (lane < 8) ? sm[lane] : 0.0f;
+        total = warp_sum(total);
+        if (lane == 0) sm[0] = 1.0f / (1.0f + expf(-total));
+    }
+    __syncthreads();
+    const float g = sm[0];
+    for (int i = tid; i < hidden_dim; i += blockDim.x) {
+        dst[i] = fmaf(g, shexp_out[i], dst[i]);
+    }
+}
+
+void launch_sigmoid_gate_add_f32(float* dst, const float* shexp_out,
+                                 const float* xb, const float* gate_w,
+                                 int hidden_dim, cudaStream_t stream) {
+    sigmoid_gate_add_f32_kernel<<<1, 256, 0, stream>>>(dst, shexp_out, xb, gate_w, hidden_dim);
 }
 
 // =============================================================================
@@ -523,6 +753,42 @@ void gqa_decode_cpu_ref(const float* q, const half* k_cache, const half* v_cache
                 acc += (scores[t] / sum_exp) * static_cast<double>(__half2float(vh[d]));
             }
             out[static_cast<size_t>(h) * head_dim + d] = static_cast<float>(acc);
+        }
+    }
+}
+
+void moe_router_topk_cpu_ref(const float* logits, int n_experts, int top_k,
+                             bool norm_weights, int* out_ids, float* out_weights) {
+    double max_l = -1e30;
+    for (int e = 0; e < n_experts; ++e) {
+        if (logits[e] > max_l) max_l = logits[e];
+    }
+    std::vector<double> probs(n_experts);
+    double sum = 0.0;
+    for (int e = 0; e < n_experts; ++e) {
+        probs[e] = std::exp(static_cast<double>(logits[e]) - max_l);
+        sum += probs[e];
+    }
+    for (int e = 0; e < n_experts; ++e) probs[e] /= sum;
+
+    double w_sum = 0.0;
+    for (int k = 0; k < top_k; ++k) {
+        int best_e = 0;
+        double best_p = -1.0;
+        for (int e = 0; e < n_experts; ++e) {
+            if (probs[e] > best_p) {
+                best_p = probs[e];
+                best_e = e;
+            }
+        }
+        out_ids[k] = best_e;
+        out_weights[k] = static_cast<float>(best_p);
+        w_sum += best_p;
+        probs[best_e] = -1.0;
+    }
+    if (norm_weights && w_sum > 0.0) {
+        for (int k = 0; k < top_k; ++k) {
+            out_weights[k] = static_cast<float>(out_weights[k] / w_sum);
         }
     }
 }

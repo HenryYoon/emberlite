@@ -206,6 +206,39 @@ int main() {
         CUDA_CHECK(cudaFree(dv));
     }
 
+    // 5. MoE Router Softmax + Top-K (64 experts, top-8, OLMoE / Qwen3-MoE shape)
+    {
+        constexpr int n_exp = 64, top_k = 8;
+        std::vector<float> hlogits(n_exp), href_w(top_k), hgot_w(top_k);
+        std::vector<int> href_id(top_k), hgot_id(top_k);
+        for (float& v : hlogits) v = dist(rng) * 3.0f;
+        moe_router_topk_cpu_ref(hlogits.data(), n_exp, top_k, false, href_id.data(), href_w.data());
+
+        float *dlog, *dw;
+        int* did;
+        CUDA_CHECK(cudaMalloc(&dlog, n_exp * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&did, top_k * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&dw, top_k * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dlog, hlogits.data(), n_exp * sizeof(float), cudaMemcpyHostToDevice));
+
+        const float us = bench_us([&]() {
+            launch_moe_router_topk_f32(dlog, n_exp, top_k, false, did, dw, stream);
+        }, stream);
+        CUDA_CHECK(cudaMemcpy(hgot_id.data(), did, top_k * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hgot_w.data(), dw, top_k * sizeof(float), cudaMemcpyDeviceToHost));
+
+        bool ids_match = (href_id == hgot_id);
+        Metrics m = compare(href_w, hgot_w);
+        const bool ok = ids_match && (m.max_abs_err < 1e-5f);
+        all_ok &= ok;
+        std::printf("[OP] %-28s time=%6.1f us | max_err=%.6f | ids=%s | %s\n",
+                    "MoE Router (64E/top-8)", us, m.max_abs_err,
+                    ids_match ? "EXACT" : "DIFF", ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(dlog));
+        CUDA_CHECK(cudaFree(did));
+        CUDA_CHECK(cudaFree(dw));
+    }
+
     CUDA_CHECK(cudaStreamDestroy(stream));
     return all_ok ? 0 : 1;
 }

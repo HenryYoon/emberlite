@@ -123,12 +123,22 @@ int main(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
     const auto& c = model.config();
-    std::fprintf(stderr,
-                 "[emberlite] Loaded %s (%s) in %.1f ms | %dL H=%d F=%d Q=%d KV=%d D=%d V=%d | "
-                 "Weights=%.1f MiB KV(ctx=%d)=%.1f MiB\n",
-                 c.name.c_str(), c.arch.c_str(), load_ms,
-                 c.n_layers, c.hidden_dim, c.ffn_dim, c.n_heads, c.n_kv_heads, c.head_dim,
-                 c.vocab_size, model.total_weight_mb(), c.max_seq_len, model.total_kv_mb());
+    if (c.n_experts > 0) {
+        std::fprintf(stderr,
+                     "[emberlite] Loaded %s (%s MoE %dE/top-%d norm=%d) in %.1f ms | "
+                     "%dL H=%d MoE_F=%d Q=%d KV=%d D=%d V=%d | Weights=%.1f MiB KV(ctx=%d)=%.1f MiB\n",
+                     c.name.c_str(), c.arch.c_str(), c.n_experts, c.n_experts_used,
+                     c.moe_norm_topk ? 1 : 0, load_ms,
+                     c.n_layers, c.hidden_dim, c.moe_ffn_dim, c.n_heads, c.n_kv_heads, c.head_dim,
+                     c.vocab_size, model.total_weight_mb(), c.max_seq_len, model.total_kv_mb());
+    } else {
+        std::fprintf(stderr,
+                     "[emberlite] Loaded %s (%s) in %.1f ms | %dL H=%d F=%d Q=%d KV=%d D=%d V=%d | "
+                     "Weights=%.1f MiB KV(ctx=%d)=%.1f MiB\n",
+                     c.name.c_str(), c.arch.c_str(), load_ms,
+                     c.n_layers, c.hidden_dim, c.ffn_dim, c.n_heads, c.n_kv_heads, c.head_dim,
+                     c.vocab_size, model.total_weight_mb(), c.max_seq_len, model.total_kv_mb());
+    }
 
     std::unordered_set<int> eos_ids;
     for (int id : parse_csv_ints(eos_csv)) eos_ids.insert(id);

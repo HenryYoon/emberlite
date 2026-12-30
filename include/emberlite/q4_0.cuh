@@ -19,6 +19,14 @@ struct block_q4_0 {
 };
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be exactly 18 bytes");
 
+// Exact GGUF block_q4_1 layout: 20 bytes for 32 weights (4-byte aligned).
+// dm.x = d (scale), dm.y = m (min). w[i] = d * u4[i] + m.
+struct block_q4_1 {
+    half2 dm;
+    uint8_t qs[QK4_0 / 2];
+};
+static_assert(sizeof(block_q4_1) == 20, "block_q4_1 must be exactly 20 bytes");
+
 // Exact GGUF block_q8_0 layout: 34 bytes for 32 weights (2-byte aligned).
 struct block_q8_0 {
     half d;
@@ -81,5 +89,18 @@ bool launch_gemv_dispatch(const void* W, uint32_t ggml_type,
                           const float* x, block_q8_1* x_q8_scratch,
                           float* y, int M, int K,
                           cudaStream_t stream = nullptr);
+
+// Zero-sync 3D packed MoE Expert GEMV: runs all `top_k` selected experts in a
+// single 2D grid launch using GPU-side indirect indexing (`d_expert_ids[slot]`).
+//   x_stride == 0 : shared input x[K] for all experts (ffn_gate_exps, ffn_up_exps)
+//   x_stride == K : per-expert input x[slot * K] (ffn_down_exps)
+//   output y      : [top_k, M]
+bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
+                              size_t expert_stride_bytes,
+                              const int* d_expert_ids, int top_k,
+                              const float* x, int x_stride,
+                              block_q8_1* x_q8_scratch,
+                              float* y, int M, int K,
+                              cudaStream_t stream = nullptr);
 
 }  // namespace emberlite
