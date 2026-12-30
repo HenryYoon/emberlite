@@ -52,14 +52,16 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 
 *(Baseline single-block-per-head GQA hits `15.8 GB/s` at `seq=8192` — establishing the exact baseline to beat with split-K FlashDecoding in Phase 3.)*
 
-### Phase 1b / 1c End-to-End Dense & MoE LLM Inference (`emberlite_run`, `sm_86`)
+### Phase 1b–4 End-to-End Dense & MoE LLM Inference (`emberlite_run`, `sm_86`)
 
-| Model | Arch / Quant | Active / Total | Weights + KV | Prefill | Decode (Eager) |
-| :--- | :--- | :--- | ---: | ---: | ---: |
-| `Qwen2.5-Coder-1.5B-Instruct` | `qwen2` Dense (`Q4_0` + `Q6_K`) | 1.5B / 1.5B | `1011 + 56 MiB` | `46.75 tok/s` | **`81.66 tok/s`** |
-| `OLMoE-1B-7B-0924-Instruct` | `olmoe` **MoE 64E/top-8** (`Q4_0`+`Q4_1`+`Q6_K`, QK-Norm) | **1.3B / 6.9B** | `3760 + 256 MiB` (0/16L offload) | `76.43 tok/s` | **`127.68 tok/s`** |
-| `Qwen3-30B-A3B` *(No LRU)* | `qwen3moe` **MoE 128E/top-8** (`Q4_K`+`Q5_K`+`Q6_K`, per-head QK-Norm) | **3.0B / 30B** | `9514 MiB` VRAM + `7128 MiB` Pinned RAM (22/48L offload) | `9.02 tok/s` | `9.39 tok/s` |
-| **`Qwen3-30B-A3B` (+ GPU LRU Cache)** | `qwen3moe` **MoE 128E/top-8** (`3860 MiB` LRU = `1525` slots, **`84.7%` hit**) | **3.0B / 30B** | `5626 + 3860 MiB` VRAM + `11016 MiB` Pinned RAM (34/48L) | **`16.84 tok/s`** | **`24.29 tok/s` (2.59×)** |
+| Model | Arch / Quant | Active / Total | Memory Layout | Prefill | Decode |
+| :--- | :--- | :--- | :--- | ---: | ---: |
+| `Qwen2.5-Coder-1.5B` *(Eager)* | `qwen2` Dense (`Q4_0`+`Q6_K`) | 1.5B / 1.5B | `1011 MiB` VRAM + `56.0 MiB` FP16 KV | `62.46 tok/s` | `61.60 tok/s` |
+| **`Qwen2.5-Coder-1.5B` (Graph + Q8 KV)** | `qwen2` Dense (`CUDA Graph` + `Q8 KV`) | 1.5B / 1.5B | `1011 MiB` VRAM + **`28.4 MiB` Q8 KV** | **`103.85 tok/s`** | **`197.01 tok/s` (3.20×)** |
+| `OLMoE-1B-7B` *(Eager)* | `olmoe` MoE 64E/top-8 (`Q4_0`+`Q4_1`+`Q6_K`) | 1.3B / 6.9B | `3760 MiB` VRAM + `256.0 MiB` FP16 KV | `54.35 tok/s` | `110.85 tok/s` |
+| **`OLMoE-1B-7B` (Graph + Q8 KV)** | `olmoe` MoE 64E/top-8 (`CUDA Graph` + `Q8 KV`) | **1.3B / 6.9B** | `3760 MiB` VRAM + **`130.0 MiB` Q8 KV** | **`87.19 tok/s`** | **`275.06 tok/s` (2.48×)** |
+| `Qwen3-30B-A3B` *(No LRU)* | `qwen3moe` MoE 128E/top-8 (`Q4_K`+`Q5_K`+`Q6_K`) | 3.0B / 30B | `9514 MiB` VRAM + `7128 MiB` Pinned RAM (22/48L) | `9.02 tok/s` | `9.39 tok/s` |
+| **`Qwen3-30B-A3B` (+ GPU LRU Cache)** | `qwen3moe` MoE 128E/top-8 (`3860 MiB` LRU = `1525` slots, **`84.7%` hit**) | **3.0B / 30B** | `5626 + 3860 MiB` VRAM + `11016 MiB` Pinned RAM (34/48L) | **`16.84 tok/s`** | **`24.29 tok/s` (2.59×)** |
 
 - **Zero-sync GPU MoE execution:** Router softmax + top-K runs on-GPU (`32.6 us`), followed by 2D-grid indirect-indexed expert GEMV (`grid = (row_blocks, top_k)`) over 3D-packed `*_exps` GGUF tensors — **zero CPU-GPU syncs per layer**, ready for CUDA Graph capture.
 - **Broad MoE compatibility:** Supports 3D packed `ffn_{gate,up,down}_exps`, optional shared experts (`*_shexp` + sigmoid gate), optional QK-Norm (auto-detecting full-dim `OLMoE` vs per-head `Qwen3`/`Qwen3-MoE`), and both `NeoX` and `Norm` RoPE layouts.
@@ -107,6 +109,6 @@ python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 - [x] **Phase 1c (Zero-Sync MoE + Pinned-RAM Expert Offload):** GPU top-K router, 2D-grid indirect-indexed 3D-packed `*_exps` `__dp4a` GEMV, QK-Norm, optional shared experts, and automatic `--vram-budget-mb` Pinned-RAM expert DMA staging — **`127.68 tok/s`** (full VRAM) / **`21.16 tok/s`** (50% offload) / **`11.85 tok/s`** (100% expert offload, only `288 MiB` weight VRAM, 100% bit-exact) on `OLMoE-1B-7B`
 - [x] **Phase 2a (`Q4_K` / `Q5_K` `__dp4a` + Global GPU LRU Expert Cache):** Fused `Q4_K` (`203.1 GB/s`) & `Q5_K` (`215.7 GB/s`) Dense/MoE kernels + O(1) Global GPU VRAM LRU Expert Cache (`84.7%` cold-start hit rate) — lifts **`Qwen3-30B-A3B` (`Q4_K_S`, 16.25 GiB)** on RTX 3060 12 GB from `9.39` → **`24.29 tok/s` (2.59× speedup, 100% bit-exact)**
 - [ ] **Phase 2b:** Sub-block parallel `Q4_K`/`Q6_K` `__dp4a` tuning (targeting 85%+ peak BW) + wide INT8 prefill GEMM
-- [ ] **Phase 3:** Full-layer decode **CUDA Graph** capture + FlashDecoding
-- [ ] **Phase 4:** Elastic KV cache (`cuMemMap` 2 MiB granules) + Q4 KV quantization + Pinned RAM embeddings
+- [x] **Phase 3 (Full-Layer Decode CUDA Graph Capture):** Device-pointer step kernels (`d_step_params`) capturing the entire Transformer + LM head + argmax into a single `cudaGraphExec_t` — lifts `Qwen2.5-1.5B` to **`187.24 tok/s`** (3.04×) and `OLMoE-1B-7B` (6.9B MoE) to **`260.66 tok/s`** (2.35×), 100% bit-exact
+- [x] **Phase 4 (INT8 KV Cache Quantization `--kv-q8`):** Per-head symmetric INT8 KV cache cutting KV VRAM by **~49.2%** (2× longer context) while composing with CUDA Graph — **`197.01 tok/s`** (`Qwen2.5-1.5B`, `28.4 MiB` KV) and **`275.06 tok/s`** (`OLMoE-6.9B`, `130.0 MiB` KV)
 - [ ] **Phase 5:** Speculative decoding (multi-token lossless graph verification) + native C++ HTTP server

@@ -70,7 +70,7 @@ def format_prompt(messages: list[dict], template: str) -> str:
 
 class EmberliteWorker:
     def __init__(self, bin_path: str, model_path: str, max_ctx: int, eos_csv: str,
-                 vram_budget_mb: int, lru_cache_mb: int, use_wsl: bool):
+                 vram_budget_mb: int, lru_cache_mb: int, no_cuda_graph: bool, kv_q8: bool, use_wsl: bool):
         cmd = (
             ["wsl", "-d", "Ubuntu-22.04", "--", bin_path]
             if use_wsl
@@ -84,6 +84,10 @@ class EmberliteWorker:
             "--eos", eos_csv,
             "--serve-stdio",
         ]
+        if no_cuda_graph:
+            cmd.append("--no-cuda-graph")
+        if kv_q8:
+            cmd.append("--kv-q8")
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -254,12 +258,14 @@ def main():
     ap.add_argument("--eos", default="151645,151643")
     ap.add_argument("--vram-budget-mb", type=int, default=0)
     ap.add_argument("--lru-cache-mb", type=int, default=3072)
+    ap.add_argument("--no-cuda-graph", action="store_true")
+    ap.add_argument("--kv-q8", action="store_true")
     args = ap.parse_args()
 
     use_wsl = os.name == "nt"
     tok = ensure_tokenizer(Path(args.tokenizer))
     worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos,
-                             args.vram_budget_mb, args.lru_cache_mb, use_wsl)
+                             args.vram_budget_mb, args.lru_cache_mb, args.no_cuda_graph, args.kv_q8, use_wsl)
     try:
         if args.serve:
             run_openai_server(worker, tok, args.host, args.port, args.model_id, args.chat_template)

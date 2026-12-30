@@ -89,6 +89,57 @@ void launch_sigmoid_gate_add_f32(float* dst, const float* shexp_out,
                                  const float* xb, const float* gate_w,
                                  int hidden_dim, cudaStream_t stream = nullptr);
 
+// Device-pointer step variants for CUDA Graph capture (no host-side scalar baking):
+//   d_step[0] = token_id, d_step[1] = pos (seq_len = pos + 1)
+bool launch_embed_lookup_dev(const void* embd_dev, uint32_t ggml_type,
+                             const int* d_token_id, int hidden_dim, float* out,
+                             cudaStream_t stream = nullptr);
+void launch_rope_neox_f32_dev(float* q, float* k,
+                              int n_heads, int n_kv_heads, int head_dim,
+                              const int* d_pos, float freq_base = 1000000.0f,
+                              cudaStream_t stream = nullptr);
+void launch_rope_norm_f32_dev(float* q, float* k,
+                              int n_heads, int n_kv_heads, int head_dim,
+                              const int* d_pos, float freq_base = 10000.0f,
+                              cudaStream_t stream = nullptr);
+void launch_kv_cache_write_f16_dev(const float* k, const float* v,
+                                   half* k_cache, half* v_cache,
+                                   int n_kv_heads, int head_dim, const int* d_pos,
+                                   cudaStream_t stream = nullptr);
+void launch_gqa_decode_f16kv_dev(const float* q,
+                                 const half* k_cache,
+                                 const half* v_cache,
+                                 float* out,
+                                 int n_heads, int n_kv_heads,
+                                 int head_dim, const int* d_pos,
+                                 cudaStream_t stream = nullptr);
+
+// Phase 4: Per-head symmetric INT8 KV cache quantization (~50% KV VRAM, 2x context)
+void launch_kv_cache_write_q8(const float* k, const float* v,
+                              int8_t* k_cache, half* k_scale,
+                              int8_t* v_cache, half* v_scale,
+                              int n_kv_heads, int head_dim, int pos,
+                              cudaStream_t stream = nullptr);
+void launch_kv_cache_write_q8_dev(const float* k, const float* v,
+                                  int8_t* k_cache, half* k_scale,
+                                  int8_t* v_cache, half* v_scale,
+                                  int n_kv_heads, int head_dim, const int* d_pos,
+                                  cudaStream_t stream = nullptr);
+void launch_gqa_decode_q8kv(const float* q,
+                            const int8_t* k_cache, const half* k_scale,
+                            const int8_t* v_cache, const half* v_scale,
+                            float* out,
+                            int n_heads, int n_kv_heads,
+                            int head_dim, int seq_len,
+                            cudaStream_t stream = nullptr);
+void launch_gqa_decode_q8kv_dev(const float* q,
+                                const int8_t* k_cache, const half* k_scale,
+                                const int8_t* v_cache, const half* v_scale,
+                                float* out,
+                                int n_heads, int n_kv_heads,
+                                int head_dim, const int* d_pos,
+                                cudaStream_t stream = nullptr);
+
 // CPU reference implementations for numerical parity tests
 void rmsnorm_cpu_ref(const float* x, const float* weight, float* y,
                      int dim, float eps = 1e-6f);

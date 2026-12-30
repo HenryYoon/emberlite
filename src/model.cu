@@ -197,6 +197,14 @@ TransformerModel::~TransformerModel() {
 }
 
 void TransformerModel::free_all() {
+    if (decode_graph_exec_ != nullptr) {
+        cudaGraphExecDestroy(decode_graph_exec_);
+        decode_graph_exec_ = nullptr;
+    }
+    if (decode_graph_ != nullptr) {
+        cudaGraphDestroy(decode_graph_);
+        decode_graph_ = nullptr;
+    }
     if (stream_ != nullptr) {
         cudaStreamSynchronize(stream_);
         cudaStreamDestroy(stream_);
@@ -246,6 +254,16 @@ void TransformerModel::free_all() {
     k_cache_.clear();
     v_cache_.clear();
 
+    for (int8_t* p : k_cache_q8_) { if (p) cudaFree(p); }
+    for (int8_t* p : v_cache_q8_) { if (p) cudaFree(p); }
+    for (half* p : k_scale_q8_) { if (p) cudaFree(p); }
+    for (half* p : v_scale_q8_) { if (p) cudaFree(p); }
+    k_cache_q8_.clear();
+    v_cache_q8_.clear();
+    k_scale_q8_.clear();
+    v_scale_q8_.clear();
+    kv_q8_ = false;
+
     auto safe_free = [](auto*& p) {
         if (p != nullptr) {
             cudaFree(p);
@@ -276,6 +294,11 @@ void TransformerModel::free_all() {
     safe_free(d_stage_up_);
     safe_free(d_stage_down_);
     safe_free(d_slot_ids_);
+    safe_free(d_step_params_);
+    if (h_step_params_ != nullptr) {
+        cudaFreeHost(h_step_params_);
+        h_step_params_ = nullptr;
+    }
     if (h_expert_ids_ != nullptr) {
         cudaFreeHost(h_expert_ids_);
         h_expert_ids_ = nullptr;
@@ -304,8 +327,9 @@ void TransformerModel::free_all() {
 }
 
 bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::string& err,
-                            int vram_budget_mb, int lru_cache_mb) {
+                            int vram_budget_mb, int lru_cache_mb, bool kv_q8) {
     free_all();
+    kv_q8_ = kv_q8;
 
     GgufFile gguf;
     if (!parse_gguf_header(gguf_path, gguf, err)) {
@@ -450,7 +474,11 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     // Reserve KV cache + staging headroom up front so we know exact VRAM left for MoE experts.
     const size_t kv_elems_per_layer =
         static_cast<size_t>(cfg_.max_seq_len) * cfg_.n_kv_heads * cfg_.head_dim;
-    const size_t kv_bytes_per_layer = kv_elems_per_layer * sizeof(half);
+    const size_t kv_scale_elems_per_layer =
+        static_cast<size_t>(cfg_.max_seq_len) * cfg_.n_kv_heads;
+    const size_t kv_bytes_per_layer = kv_q8_
+        ? (kv_elems_per_layer * sizeof(int8_t) + kv_scale_elems_per_layer * sizeof(half))
+        : (kv_elems_per_layer * sizeof(half));
     const size_t planned_kv_bytes = static_cast<size_t>(cfg_.n_layers) * 2 * kv_bytes_per_layer;
     constexpr size_t kScratchReserveBytes = 128ULL * 1024ULL * 1024ULL;
 
@@ -578,13 +606,27 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     }
     fclose(fp);
 
-    // Allocate FP16 KV caches
-    k_cache_.resize(cfg_.n_layers, nullptr);
-    v_cache_.resize(cfg_.n_layers, nullptr);
-    for (int l = 0; l < cfg_.n_layers; ++l) {
-        CUDA_CHECK(cudaMalloc(&k_cache_[l], kv_bytes_per_layer));
-        CUDA_CHECK(cudaMalloc(&v_cache_[l], kv_bytes_per_layer));
-        total_kv_bytes_ += 2 * kv_bytes_per_layer;
+    // Allocate KV caches (FP16 or Phase 4 per-head INT8)
+    if (kv_q8_) {
+        k_cache_q8_.resize(cfg_.n_layers, nullptr);
+        v_cache_q8_.resize(cfg_.n_layers, nullptr);
+        k_scale_q8_.resize(cfg_.n_layers, nullptr);
+        v_scale_q8_.resize(cfg_.n_layers, nullptr);
+        for (int l = 0; l < cfg_.n_layers; ++l) {
+            CUDA_CHECK(cudaMalloc(&k_cache_q8_[l], kv_elems_per_layer * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&v_cache_q8_[l], kv_elems_per_layer * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&k_scale_q8_[l], kv_scale_elems_per_layer * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&v_scale_q8_[l], kv_scale_elems_per_layer * sizeof(half)));
+            total_kv_bytes_ += 2 * kv_bytes_per_layer;
+        }
+    } else {
+        k_cache_.resize(cfg_.n_layers, nullptr);
+        v_cache_.resize(cfg_.n_layers, nullptr);
+        for (int l = 0; l < cfg_.n_layers; ++l) {
+            CUDA_CHECK(cudaMalloc(&k_cache_[l], kv_bytes_per_layer));
+            CUDA_CHECK(cudaMalloc(&v_cache_[l], kv_bytes_per_layer));
+            total_kv_bytes_ += 2 * kv_bytes_per_layer;
+        }
     }
 
     // Allocate device scratch buffers
@@ -607,6 +649,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     CUDA_CHECK(cudaMalloc(&d_logits_, cfg_.vocab_size * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_x_q8_, (max_k / QK8_1) * sizeof(block_q8_1)));
     CUDA_CHECK(cudaMalloc(&d_argmax_, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_step_params_, 2 * sizeof(int)));
+    CUDA_CHECK(cudaHostAlloc(&h_step_params_, 2 * sizeof(int), cudaHostAllocDefault));
 
     if (cfg_.n_experts > 0) {
         CUDA_CHECK(cudaMalloc(&d_router_logits_, cfg_.n_experts * sizeof(float)));
@@ -715,14 +759,22 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                                  cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
         }
 
-        // Append K, V to FP16 KV cache
-        launch_kv_cache_write_f16(d_k_, d_v_, k_cache_[l], v_cache_[l],
-                                  cfg_.n_kv_heads, cfg_.head_dim, pos, stream_);
-
-        // Grouped-Query Attention decode over [0 .. pos]
-        launch_gqa_decode_f16kv(d_q_, k_cache_[l], v_cache_[l], d_att_,
-                                cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
-                                pos + 1, stream_);
+        // Append K, V to KV cache + GQA decode over [0 .. pos]
+        if (kv_q8_) {
+            launch_kv_cache_write_q8(d_k_, d_v_, k_cache_q8_[l], k_scale_q8_[l],
+                                     v_cache_q8_[l], v_scale_q8_[l],
+                                     cfg_.n_kv_heads, cfg_.head_dim, pos, stream_);
+            launch_gqa_decode_q8kv(d_q_, k_cache_q8_[l], k_scale_q8_[l],
+                                   v_cache_q8_[l], v_scale_q8_[l], d_att_,
+                                   cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                   pos + 1, stream_);
+        } else {
+            launch_kv_cache_write_f16(d_k_, d_v_, k_cache_[l], v_cache_[l],
+                                      cfg_.n_kv_heads, cfg_.head_dim, pos, stream_);
+            launch_gqa_decode_f16kv(d_q_, k_cache_[l], v_cache_[l], d_att_,
+                                    cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                    pos + 1, stream_);
+        }
 
         // Output projection + residual
         launch_gemv_dispatch(L.wo.data, L.wo.type, d_att_, d_x_q8_, d_xb2_, H, q_dim, stream_);
@@ -881,7 +933,153 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                          d_xb_, d_x_q8_, d_logits_, cfg_.vocab_size, H, stream_);
 }
 
+void TransformerModel::forward_graph_body_dev() {
+    const int H = cfg_.hidden_dim;
+    const int F = cfg_.ffn_dim;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+    const int* d_tok = d_step_params_;
+    const int* d_pos = d_step_params_ + 1;
+
+    launch_embed_lookup_dev(token_embd_.data, token_embd_.type, d_tok, H, d_x_, stream_);
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& L = layers_[l];
+        launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.attn_norm.data),
+                           d_xb_, H, cfg_.rms_eps, stream_);
+        launch_gemv_dispatch(L.wq.data, L.wq.type, d_xb_, d_x_q8_, d_q_, q_dim, H, stream_);
+        launch_gemv_dispatch(L.wk.data, L.wk.type, d_xb_, d_x_q8_, d_k_, kv_dim, H, stream_);
+        launch_gemv_dispatch(L.wv.data, L.wv.type, d_xb_, d_x_q8_, d_v_, kv_dim, H, stream_);
+
+        if (L.bq.data) launch_add_f32(d_q_, static_cast<const float*>(L.bq.data), q_dim, stream_);
+        if (L.bk.data) launch_add_f32(d_k_, static_cast<const float*>(L.bk.data), kv_dim, stream_);
+        if (L.bv.data) launch_add_f32(d_v_, static_cast<const float*>(L.bv.data), kv_dim, stream_);
+
+        if (L.q_norm.data) {
+            if (L.q_norm.rows == cfg_.head_dim) {
+                launch_rmsnorm_heads_f32(d_q_, static_cast<const float*>(L.q_norm.data),
+                                         cfg_.n_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+            } else {
+                launch_rmsnorm_f32(d_q_, static_cast<const float*>(L.q_norm.data),
+                                   d_q_, q_dim, cfg_.rms_eps, stream_);
+            }
+        }
+        if (L.k_norm.data) {
+            if (L.k_norm.rows == cfg_.head_dim) {
+                launch_rmsnorm_heads_f32(d_k_, static_cast<const float*>(L.k_norm.data),
+                                         cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+            } else {
+                launch_rmsnorm_f32(d_k_, static_cast<const float*>(L.k_norm.data),
+                                   d_k_, kv_dim, cfg_.rms_eps, stream_);
+            }
+        }
+
+        if (cfg_.rope_neox) {
+            launch_rope_neox_f32_dev(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
+                                     cfg_.head_dim, d_pos, cfg_.rope_freq_base, stream_);
+        } else {
+            launch_rope_norm_f32_dev(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
+                                     cfg_.head_dim, d_pos, cfg_.rope_freq_base, stream_);
+        }
+
+        if (kv_q8_) {
+            launch_kv_cache_write_q8_dev(d_k_, d_v_, k_cache_q8_[l], k_scale_q8_[l],
+                                         v_cache_q8_[l], v_scale_q8_[l],
+                                         cfg_.n_kv_heads, cfg_.head_dim, d_pos, stream_);
+            launch_gqa_decode_q8kv_dev(d_q_, k_cache_q8_[l], k_scale_q8_[l],
+                                       v_cache_q8_[l], v_scale_q8_[l], d_att_,
+                                       cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                       d_pos, stream_);
+        } else {
+            launch_kv_cache_write_f16_dev(d_k_, d_v_, k_cache_[l], v_cache_[l],
+                                          cfg_.n_kv_heads, cfg_.head_dim, d_pos, stream_);
+            launch_gqa_decode_f16kv_dev(d_q_, k_cache_[l], v_cache_[l], d_att_,
+                                        cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                        d_pos, stream_);
+        }
+
+        launch_gemv_dispatch(L.wo.data, L.wo.type, d_att_, d_x_q8_, d_xb2_, H, q_dim, stream_);
+        launch_add_f32(d_x_, d_xb2_, H, stream_);
+
+        launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.ffn_norm.data),
+                           d_xb_, H, cfg_.rms_eps, stream_);
+
+        if (L.is_moe) {
+            const int E = cfg_.n_experts;
+            const int K_used = cfg_.n_experts_used;
+            const int M_ffn = cfg_.moe_ffn_dim;
+            launch_gemv_dispatch(L.moe_router.data, L.moe_router.type,
+                                 d_xb_, d_x_q8_, d_router_logits_, E, H, stream_);
+            launch_moe_router_topk_f32(d_router_logits_, E, K_used, cfg_.moe_norm_topk,
+                                       d_expert_ids_, d_expert_weights_, stream_);
+            launch_moe_gemv_dispatch(L.moe_gate_exps.data, L.moe_gate_exps.type,
+                                     L.moe_gate_exps.slice_bytes, d_expert_ids_, K_used,
+                                     d_xb_, 0, d_x_q8_, d_moe_gate_, M_ffn, H, stream_);
+            launch_moe_gemv_dispatch(L.moe_up_exps.data, L.moe_up_exps.type,
+                                     L.moe_up_exps.slice_bytes, d_expert_ids_, K_used,
+                                     d_xb_, 0, d_x_q8_, d_moe_up_, M_ffn, H, stream_);
+            launch_swiglu_f32(d_moe_gate_, d_moe_up_, d_moe_act_, K_used * M_ffn, stream_);
+            launch_moe_gemv_dispatch(L.moe_down_exps.data, L.moe_down_exps.type,
+                                     L.moe_down_exps.slice_bytes, d_expert_ids_, K_used,
+                                     d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
+            launch_moe_weighted_accum_f32(d_x_, d_moe_down_, d_expert_weights_,
+                                          K_used, H, stream_);
+            if (L.shexp_gate.data) {
+                const int SF = cfg_.shexp_ffn_dim;
+                launch_gemv_dispatch(L.shexp_gate.data, L.shexp_gate.type,
+                                     d_xb_, d_x_q8_, d_gate_, SF, H, stream_);
+                launch_gemv_dispatch(L.shexp_up.data, L.shexp_up.type,
+                                     d_xb_, d_x_q8_, d_up_, SF, H, stream_);
+                launch_swiglu_f32(d_gate_, d_up_, d_ffn_act_, SF, stream_);
+                launch_gemv_dispatch(L.shexp_down.data, L.shexp_down.type,
+                                     d_ffn_act_, d_x_q8_, d_xb2_, H, SF, stream_);
+                if (L.shexp_gate_inp.data) {
+                    launch_sigmoid_gate_add_f32(d_x_, d_xb2_, d_xb_,
+                                                static_cast<const float*>(L.shexp_gate_inp.data),
+                                                H, stream_);
+                } else {
+                    launch_add_f32(d_x_, d_xb2_, H, stream_);
+                }
+            }
+        } else {
+            launch_gemv_dispatch(L.w_gate.data, L.w_gate.type, d_xb_, d_x_q8_, d_gate_, F, H, stream_);
+            launch_gemv_dispatch(L.w_up.data, L.w_up.type, d_xb_, d_x_q8_, d_up_, F, H, stream_);
+            launch_swiglu_f32(d_gate_, d_up_, d_ffn_act_, F, stream_);
+            launch_gemv_dispatch(L.w_down.data, L.w_down.type, d_ffn_act_, d_x_q8_, d_xb2_, H, F, stream_);
+            launch_add_f32(d_x_, d_xb2_, H, stream_);
+        }
+    }
+
+    launch_rmsnorm_f32(d_x_, static_cast<const float*>(output_norm_.data),
+                       d_xb_, H, cfg_.rms_eps, stream_);
+    launch_gemv_dispatch(output_weight_.data, output_weight_.type,
+                         d_xb_, d_x_q8_, d_logits_, cfg_.vocab_size, H, stream_);
+    launch_argmax_f32(d_logits_, cfg_.vocab_size, d_argmax_, stream_);
+}
+
 int TransformerModel::forward_argmax(int token_id, int pos) {
+    if (use_cuda_graph_ && offloaded_moe_layers_ == 0) {
+        h_step_params_[0] = token_id;
+        h_step_params_[1] = pos;
+        CUDA_CHECK(cudaMemcpyAsync(d_step_params_, h_step_params_, 2 * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+
+        if (decode_graph_exec_ == nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            forward_graph_body_dev();
+            CUDA_CHECK(cudaStreamEndCapture(stream_, &decode_graph_));
+            CUDA_CHECK(cudaGraphInstantiate(&decode_graph_exec_, decode_graph_, nullptr, nullptr, 0));
+        }
+
+        CUDA_CHECK(cudaGraphLaunch(decode_graph_exec_, stream_));
+        int next_id = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&next_id, d_argmax_, sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        return next_id;
+    }
+
     forward(token_id, pos, true);
     launch_argmax_f32(d_logits_, cfg_.vocab_size, d_argmax_, stream_);
     int next_id = 0;

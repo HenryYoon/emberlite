@@ -91,7 +91,7 @@ public:
     // When offloaded layers exist, reserves `lru_cache_mb` (default 2048 MiB) of VRAM
     // for a global GPU LRU Expert Cache to eliminate redundant PCIe DMA transfers.
     bool load(const std::string& gguf_path, int max_seq_len, std::string& err,
-              int vram_budget_mb = 0, int lru_cache_mb = 2048);
+              int vram_budget_mb = 0, int lru_cache_mb = 2048, bool kv_q8 = false);
     void free_all();
 
     // Forward pass through all transformer blocks (updates KV cache at `pos`).
@@ -100,6 +100,10 @@ public:
 
     // Runs forward(token_id, pos, true) + GPU argmax and returns the predicted next token ID.
     int forward_argmax(int token_id, int pos);
+
+    void set_use_cuda_graph(bool enabled) { use_cuda_graph_ = enabled; }
+    bool cuda_graph_active() const { return decode_graph_exec_ != nullptr; }
+    bool kv_is_q8() const { return kv_q8_; }
 
     const ModelConfig& config() const { return cfg_; }
     double total_weight_mb() const { return static_cast<double>(total_weight_bytes_) / (1024.0 * 1024.0); }
@@ -135,6 +139,13 @@ private:
 
     std::vector<half*> k_cache_;
     std::vector<half*> v_cache_;
+
+    // Phase 4: Per-head symmetric INT8 KV cache (~50% VRAM vs FP16)
+    bool kv_q8_ = false;
+    std::vector<int8_t*> k_cache_q8_;
+    std::vector<int8_t*> v_cache_q8_;
+    std::vector<half*> k_scale_q8_;
+    std::vector<half*> v_scale_q8_;
 
     // Device scratch buffers (dense + shared)
     float* d_x_ = nullptr;
@@ -176,6 +187,15 @@ private:
     int* d_slot_ids_ = nullptr;    // active slot indices [top_k] on GPU
     int* h_expert_ids_ = nullptr;  // pinned host readback buffer [top_k]
     int* h_slot_ids_ = nullptr;    // pinned host slot-index upload buffer [top_k]
+
+    // Phase 3: Full-layer Decode CUDA Graph capture state
+    bool use_cuda_graph_ = true;
+    int* d_step_params_ = nullptr;  // [0] = token_id, [1] = pos
+    int* h_step_params_ = nullptr;  // pinned host [2]
+    cudaGraph_t decode_graph_ = nullptr;
+    cudaGraphExec_t decode_graph_exec_ = nullptr;
+
+    void forward_graph_body_dev();
 
     cudaStream_t stream_ = nullptr;
 };

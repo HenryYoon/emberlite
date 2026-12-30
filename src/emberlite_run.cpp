@@ -88,6 +88,8 @@ int main(int argc, char** argv) {
     int max_ctx = 2048;
     int vram_budget_mb = 0;
     int lru_cache_mb = 2048;
+    bool use_cuda_graph = true;
+    bool kv_q8 = false;
     bool serve_stdio = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -104,6 +106,10 @@ int main(int argc, char** argv) {
             vram_budget_mb = std::stoi(argv[++i]);
         } else if (arg == "--lru-cache-mb" && i + 1 < argc) {
             lru_cache_mb = std::stoi(argv[++i]);
+        } else if (arg == "--no-cuda-graph") {
+            use_cuda_graph = false;
+        } else if (arg == "--kv-q8") {
+            kv_q8 = true;
         } else if (arg == "--eos" && i + 1 < argc) {
             eos_csv = argv[++i];
         } else if (arg == "--serve-stdio") {
@@ -120,9 +126,10 @@ int main(int argc, char** argv) {
     }
 
     emberlite::TransformerModel model;
+    model.set_use_cuda_graph(use_cuda_graph);
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!model.load(model_path, max_ctx, err, vram_budget_mb, lru_cache_mb)) {
+    if (!model.load(model_path, max_ctx, err, vram_budget_mb, lru_cache_mb, kv_q8)) {
         std::fprintf(stderr, "Load failed: %s\n", err.c_str());
         return 1;
     }
@@ -130,24 +137,25 @@ int main(int argc, char** argv) {
     double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
     const auto& c = model.config();
+    const char* kv_tag = model.kv_is_q8() ? "Q8" : "FP16";
     if (c.n_experts > 0) {
         std::fprintf(stderr,
                      "[emberlite] Loaded %s (%s MoE %dE/top-%d norm=%d) in %.1f ms | "
                      "%dL H=%d MoE_F=%d Q=%d KV=%d D=%d V=%d | "
-                     "VRAM=%.1f MiB LRU=%.1f MiB (%d slots) PinnedRAM=%.1f MiB (%d/%dL offloaded) KV(ctx=%d)=%.1f MiB\n",
+                     "VRAM=%.1f MiB LRU=%.1f MiB (%d slots) PinnedRAM=%.1f MiB (%d/%dL offloaded) KV_%s(ctx=%d)=%.1f MiB\n",
                      c.name.c_str(), c.arch.c_str(), c.n_experts, c.n_experts_used,
                      c.moe_norm_topk ? 1 : 0, load_ms,
                      c.n_layers, c.hidden_dim, c.moe_ffn_dim, c.n_heads, c.n_kv_heads, c.head_dim,
                      c.vocab_size, model.total_weight_mb(), model.total_cache_mb(), model.cache_slots(),
                      model.total_pinned_mb(), model.offloaded_moe_layers(), c.n_layers,
-                     c.max_seq_len, model.total_kv_mb());
+                     kv_tag, c.max_seq_len, model.total_kv_mb());
     } else {
         std::fprintf(stderr,
                      "[emberlite] Loaded %s (%s) in %.1f ms | %dL H=%d F=%d Q=%d KV=%d D=%d V=%d | "
-                     "Weights=%.1f MiB KV(ctx=%d)=%.1f MiB\n",
+                     "Weights=%.1f MiB KV_%s(ctx=%d)=%.1f MiB\n",
                      c.name.c_str(), c.arch.c_str(), load_ms,
                      c.n_layers, c.hidden_dim, c.ffn_dim, c.n_heads, c.n_kv_heads, c.head_dim,
-                     c.vocab_size, model.total_weight_mb(), c.max_seq_len, model.total_kv_mb());
+                     c.vocab_size, model.total_weight_mb(), kv_tag, c.max_seq_len, model.total_kv_mb());
     }
 
     std::unordered_set<int> eos_ids;
