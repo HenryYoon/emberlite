@@ -7,6 +7,7 @@ using Hugging Face `tokenizers` for Qwen2.5 ChatML encoding/decoding.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -154,6 +155,21 @@ class EmberliteWorker:
             self.proc.terminate()
 
 
+def clean_gemma4_output(raw: str, keep_thought_as_think: bool = True) -> str:
+    # Gemma 4 emits: <|channel>thought\n...<channel|>Final answer<turn|>
+    raw = re.sub(r"(?:<turn\|>|<eos>|<pad>)+$", "", raw)
+    m = re.match(r"^\s*<\|channel>thought\s*(.*?)<channel\|>\s*", raw, flags=re.DOTALL)
+    if m:
+        thought = m.group(1).strip()
+        answer = raw[m.end():]
+        if thought and keep_thought_as_think:
+            return f"<think>\n{thought}\n</think>\n{answer}"
+        return answer
+    # Fallback if special tokens were already stripped
+    raw = re.sub(r"^thought\s*\n", "", raw)
+    return raw
+
+
 def run_openai_server(worker: EmberliteWorker, tok: Tokenizer, host: str, port: int, model_id: str, template: str):
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, obj: dict):
@@ -198,10 +214,15 @@ def run_openai_server(worker: EmberliteWorker, tok: Tokenizer, host: str, port: 
             prompt_str = format_prompt(messages, template)
             prompt_ids = tok.encode(prompt_str, add_special_tokens=False).ids
             gen_ids, stats = worker.generate(prompt_ids, max_tokens)
-            text = tok.decode(gen_ids, skip_special_tokens=True)
+            if template == "gemma4":
+                raw_text = tok.decode(gen_ids, skip_special_tokens=False)
+                # Strip thought block on non-streaming requests (Open WebUI web-search query/title JSON)
+                text = clean_gemma4_output(raw_text, keep_thought_as_think=stream)
+            else:
+                text = tok.decode(gen_ids, skip_special_tokens=True)
             print(
                 f"[emberlite-srv] prompt={len(prompt_ids)} gen={len(gen_ids)} "
-                f"decode={stats.get('decode_tps', 0):.2f} tok/s",
+                f"stream={stream} decode={stats.get('decode_tps', 0):.2f} tok/s",
                 file=sys.stderr,
             )
 
@@ -298,7 +319,10 @@ def main():
             prompt_str = format_prompt([{"role": "user", "content": args.prompt}], args.chat_template)
             prompt_ids = tok.encode(prompt_str, add_special_tokens=False).ids
             gen_ids, stats = worker.generate(prompt_ids, args.max_gen)
-            text = tok.decode(gen_ids, skip_special_tokens=True)
+            if args.chat_template == "gemma4":
+                text = clean_gemma4_output(tok.decode(gen_ids, skip_special_tokens=False), keep_thought_as_think=True)
+            else:
+                text = tok.decode(gen_ids, skip_special_tokens=True)
             print("=== Prompt ===")
             print(args.prompt)
             print("\n=== emberlite Output ===")
