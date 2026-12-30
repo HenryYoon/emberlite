@@ -60,6 +60,16 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 - **Zero-sync GPU MoE execution:** Router softmax + top-K runs on-GPU (`32.6 us`), followed by 2D-grid indirect-indexed expert GEMV (`grid = (row_blocks, top_k)`) over 3D-packed `*_exps` GGUF tensors — **zero CPU-GPU syncs per layer**, ready for CUDA Graph capture.
 - **Broad MoE compatibility:** Supports 3D packed `ffn_{gate,up,down}_exps`, optional shared experts (`*_shexp` + sigmoid gate), optional QK-Norm (auto-detecting full-dim `OLMoE` vs per-head `Qwen3`/`Qwen3-MoE`), and both `NeoX` and `Norm` RoPE layouts.
 
+### Pinned-RAM MoE Expert Offload (`OLMoE-1B-7B`, RTX 3060 12 GB + PCIe 3.0 x16)
+
+Automatic `--vram-budget-mb` spilling keeps Attention, Router, Shared Experts, KV cache, and as many MoE layers as fit in VRAM, while spilling remaining 3D `*_exps` tensors into page-locked Pinned Host RAM (`cudaHostAlloc`) and DMA-streaming **only the `top_k` selected experts** into a tiny VRAM staging buffer:
+
+| Mode | VRAM Weights | Pinned RAM | Offloaded Layers | Decode (`64 tok`) | Output Parity |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| Full VRAM (`--vram-budget-mb 0`) | `3,760.4 MiB` | `0.0 MiB` | `0 / 16` | **`127.68 tok/s`** | Reference |
+| 50% Hybrid (`--vram-budget-mb 2400`) | `2,032.4 MiB` | `1,728.0 MiB` | `8 / 16` | **`21.16 tok/s`** | **100% Exact** |
+| 100% Expert Offload (`--vram-budget-mb 700`) | **`288.4 MiB`** | `3,472.0 MiB` | `16 / 16` | **`11.85 tok/s`** | **100% Exact** |
+
 ---
 
 ## Build & Run (WSL2 `Ubuntu-22.04`)
@@ -90,7 +100,7 @@ python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 - [x] **Phase 0 (Foundation):** `sm_86` CUDA 12.9 toolchain, GGUF v2/v3 header parser, fused `Q4_0 × Q8_1 __dp4a` GEMV hitting **90.6% peak VRAM bandwidth**
 - [x] **Phase 1a (Buffered GGUF + Core Ops):** 4 MiB buffered GGUF parser (`643×` speedup) + verified `RMSNorm`, FP64-phase `RoPE NeoX`, `SwiGLU`, and online-softmax `GQA Decode` (`max_err=0.000000`)
 - [x] **Phase 1b (End-to-End Dense Inference):** `TransformerModel` GGUF loader (`Q4_0`/`Q4_1`/`Q8_0`/`Q6_K`/`F16`/`F32` dispatch, optional QKV biases, tied/untied LM head) + `emberlite_run` + OpenAI HTTP bridge — **`81.66 tok/s`** eager decode on `Qwen2.5-Coder-1.5B Q4_0`
-- [x] **Phase 1c (Zero-Sync MoE Support):** GPU top-K router, 2D-grid indirect-indexed 3D-packed `*_exps` `__dp4a` GEMV, QK-Norm (per-head & full-dim), optional shared experts, and `NeoX`/`Norm` RoPE — **`102.29 tok/s`** eager decode on `OLMoE-1B-7B` (6.9B total / 1.3B active, 64E/top-8)
+- [x] **Phase 1c (Zero-Sync MoE + Pinned-RAM Expert Offload):** GPU top-K router, 2D-grid indirect-indexed 3D-packed `*_exps` `__dp4a` GEMV, QK-Norm, optional shared experts, and automatic `--vram-budget-mb` Pinned-RAM expert DMA staging — **`127.68 tok/s`** (full VRAM) / **`21.16 tok/s`** (50% offload) / **`11.85 tok/s`** (100% expert offload, only `288 MiB` weight VRAM, 100% bit-exact) on `OLMoE-1B-7B`
 - [ ] **Phase 2:** Fused `Q4_K` / `Q6_K` `__dp4a` GEMV + wide INT8 prefill GEMM
 - [ ] **Phase 3:** Full-layer decode **CUDA Graph** capture + FlashDecoding
 - [ ] **Phase 4:** Elastic KV cache (`cuMemMap` 2 MiB granules) + Q4 KV quantization + Pinned RAM embeddings

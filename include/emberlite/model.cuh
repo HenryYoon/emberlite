@@ -41,6 +41,7 @@ struct DeviceTensor {
     int cols = 0;
     int slices = 1;
     size_t slice_bytes = 0;
+    bool is_pinned_host = false;
 };
 
 struct LayerWeights {
@@ -64,6 +65,7 @@ struct LayerWeights {
 
     // MoE FFN weights (3D packed *_exps, used when is_moe)
     bool is_moe = false;
+    bool experts_offloaded = false;  // true = *_exps live in Pinned Host RAM, DMA'd per top-k
     DeviceTensor moe_router;     // ffn_gate_inp.weight [hidden_dim, n_experts]
     DeviceTensor moe_gate_exps;  // ffn_gate_exps.weight [hidden_dim, moe_ffn_dim, n_experts]
     DeviceTensor moe_up_exps;    // ffn_up_exps.weight [hidden_dim, moe_ffn_dim, n_experts]
@@ -84,8 +86,10 @@ public:
     TransformerModel(const TransformerModel&) = delete;
     TransformerModel& operator=(const TransformerModel&) = delete;
 
-    // Load all weights from GGUF directly into RTX 3060 VRAM and allocate KV cache + scratch.
-    bool load(const std::string& gguf_path, int max_seq_len, std::string& err);
+    // Load weights from GGUF into VRAM, automatically spilling MoE expert tensors
+    // into Pinned Host RAM (cudaHostAlloc) when exceeding `vram_budget_mb` (0 = auto).
+    bool load(const std::string& gguf_path, int max_seq_len, std::string& err,
+              int vram_budget_mb = 0);
     void free_all();
 
     // Forward pass through all transformer blocks (updates KV cache at `pos`).
@@ -97,14 +101,18 @@ public:
 
     const ModelConfig& config() const { return cfg_; }
     double total_weight_mb() const { return static_cast<double>(total_weight_bytes_) / (1024.0 * 1024.0); }
+    double total_pinned_mb() const { return static_cast<double>(total_pinned_bytes_) / (1024.0 * 1024.0); }
     double total_kv_mb() const { return static_cast<double>(total_kv_bytes_) / (1024.0 * 1024.0); }
+    int offloaded_moe_layers() const { return offloaded_moe_layers_; }
 
 private:
     ModelConfig cfg_;
     bool loaded_ = false;
     bool tied_embeddings_ = false;
     uint64_t total_weight_bytes_ = 0;
+    uint64_t total_pinned_bytes_ = 0;
     uint64_t total_kv_bytes_ = 0;
+    int offloaded_moe_layers_ = 0;
 
     DeviceTensor token_embd_;
     DeviceTensor output_norm_;
@@ -137,6 +145,13 @@ private:
     float* d_moe_up_ = nullptr;
     float* d_moe_act_ = nullptr;
     float* d_moe_down_ = nullptr;
+
+    // On-demand VRAM staging buffers for Pinned-RAM offloaded MoE layers
+    void* d_stage_gate_ = nullptr;
+    void* d_stage_up_ = nullptr;
+    void* d_stage_down_ = nullptr;
+    int* d_slot_ids_ = nullptr;    // [0, 1, ..., top_k - 1] on GPU
+    int* h_expert_ids_ = nullptr;  // pinned host readback buffer [top_k]
 
     cudaStream_t stream_ = nullptr;
 };

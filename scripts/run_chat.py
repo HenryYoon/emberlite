@@ -69,13 +69,20 @@ def format_prompt(messages: list[dict], template: str) -> str:
 
 
 class EmberliteWorker:
-    def __init__(self, bin_path: str, model_path: str, max_ctx: int, eos_csv: str, use_wsl: bool):
+    def __init__(self, bin_path: str, model_path: str, max_ctx: int, eos_csv: str,
+                 vram_budget_mb: int, use_wsl: bool):
         cmd = (
             ["wsl", "-d", "Ubuntu-22.04", "--", bin_path]
             if use_wsl
             else [bin_path]
         )
-        cmd += ["--model", model_path, "--max-ctx", str(max_ctx), "--eos", eos_csv, "--serve-stdio"]
+        cmd += [
+            "--model", model_path,
+            "--max-ctx", str(max_ctx),
+            "--vram-budget-mb", str(vram_budget_mb),
+            "--eos", eos_csv,
+            "--serve-stdio",
+        ]
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -244,11 +251,12 @@ def main():
     ap.add_argument("--model-id", default="emberlite-qwen2.5-coder-1.5b-q4_0")
     ap.add_argument("--chat-template", default="chatml", choices=["chatml", "olmoe"])
     ap.add_argument("--eos", default="151645,151643")
+    ap.add_argument("--vram-budget-mb", type=int, default=0)
     args = ap.parse_args()
 
     use_wsl = os.name == "nt"
     tok = ensure_tokenizer(Path(args.tokenizer))
-    worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos, use_wsl)
+    worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos, args.vram_budget_mb, use_wsl)
     try:
         if args.serve:
             run_openai_server(worker, tok, args.host, args.port, args.model_id, args.chat_template)
