@@ -43,6 +43,16 @@ struct block_q4_K {
 };
 static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be exactly 144 bytes");
 
+// Exact GGUF block_q5_K layout: 176 bytes for 256 weights (16-byte aligned).
+// dm.x = d (super-block scale), dm.y = dmin (super-block min).
+struct block_q5_K {
+    half2 dm;
+    uint8_t scales[12];
+    uint8_t qh[QK_K / 8];
+    uint8_t qs[QK_K / 2];
+};
+static_assert(sizeof(block_q5_K) == 176, "block_q5_K must be exactly 176 bytes");
+
 // Exact GGUF block_q6_K layout: 210 bytes for 256 weights (2-byte aligned).
 struct block_q6_K {
     uint8_t ql[QK_K / 2];      // quants, lower 4 bits
@@ -93,7 +103,12 @@ void launch_gemv_q4_k_q8_1_dp4a(const block_q4_K* W, const block_q8_1* x_q8,
                                 float* y, int M, int K,
                                 cudaStream_t stream = nullptr);
 
+void launch_gemv_q5_k_q8_1_dp4a(const block_q5_K* W, const block_q8_1* x_q8,
+                                float* y, int M, int K,
+                                cudaStream_t stream = nullptr);
+
 void gemv_q4_k_cpu_ref(const block_q4_K* W, const float* x, float* y, int M, int K);
+void gemv_q5_k_cpu_ref(const block_q5_K* W, const float* x, float* y, int M, int K);
 
 void launch_gemv_q6_k_warp_f32(const block_q6_K* W, const float* x, float* y,
                                int M, int K, cudaStream_t stream = nullptr);

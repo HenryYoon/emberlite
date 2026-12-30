@@ -286,6 +286,53 @@ int main() {
         CUDA_CHECK(cudaFree(dy));
     }
 
+    // 7. Q5_K x Q8_1 __dp4a GEMV (numerical parity + RTX 3060 bandwidth benchmark)
+    {
+        constexpr int M = 4096, K = 4096;
+        const int nb = K / QK_K;
+        std::vector<block_q5_K> hw(static_cast<size_t>(M) * nb);
+        std::vector<float> hx(K), href(M), hgot(M);
+        std::uniform_int_distribution<int> u8dist(0, 255);
+        for (float& v : hx) v = dist(rng);
+        for (auto& blk : hw) {
+            blk.dm = __floats2half2_rn(0.02f + 0.01f * std::fabs(dist(rng)),
+                                       0.01f + 0.01f * std::fabs(dist(rng)));
+            for (int i = 0; i < 12; ++i) blk.scales[i] = static_cast<uint8_t>(u8dist(rng) & 0x3F);
+            for (int i = 0; i < QK_K / 8; ++i) blk.qh[i] = static_cast<uint8_t>(u8dist(rng));
+            for (int i = 0; i < QK_K / 2; ++i) blk.qs[i] = static_cast<uint8_t>(u8dist(rng));
+        }
+        gemv_q5_k_cpu_ref(hw.data(), hx.data(), href.data(), M, K);
+
+        block_q5_K* dw = nullptr;
+        block_q8_1* dxq8 = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        CUDA_CHECK(cudaMalloc(&dw, hw.size() * sizeof(block_q5_K)));
+        CUDA_CHECK(cudaMalloc(&dx, K * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dxq8, (K / QK8_1) * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&dy, M * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(block_q5_K), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+
+        const float us = bench_us([&]() {
+            launch_quantize_x_q8_1(dx, dxq8, K, stream);
+            launch_gemv_q5_k_q8_1_dp4a(dw, dxq8, dy, M, K, stream);
+        }, stream);
+        CUDA_CHECK(cudaMemcpy(hgot.data(), dy, M * sizeof(float), cudaMemcpyDeviceToHost));
+
+        Metrics m = compare(href, hgot);
+        const double bytes = static_cast<double>(hw.size() * sizeof(block_q5_K) + K * sizeof(float) + M * sizeof(float));
+        const double bw = (bytes / (us * 1.0e-6)) / 1.0e9;
+        const bool ok = (m.cosine_sim > 0.9999);
+        all_ok &= ok;
+        std::printf("[OP] %-28s time=%6.1f us | BW=%6.1f GB/s (%.1f%%) | cos=%.6f | %s\n",
+                    "Q5_K __dp4a (4096x4096)", us, bw, 100.0 * bw / gpu.peak_bw_gbps,
+                    m.cosine_sim, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(dw));
+        CUDA_CHECK(cudaFree(dx));
+        CUDA_CHECK(cudaFree(dxq8));
+        CUDA_CHECK(cudaFree(dy));
+    }
+
     CUDA_CHECK(cudaStreamDestroy(stream));
     return all_ok ? 0 : 1;
 }
