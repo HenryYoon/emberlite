@@ -133,4 +133,12 @@ bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
                               float* y, int M, int K,
                               cudaStream_t stream = nullptr);
 
+// Phase 5: Batched multi-token GEMM (B <= 8) reading each weight block ONCE from VRAM
+// for lossless speculative decoding verification & fast batched prefill.
+//   X: [B, K], Y: [B, M]
+bool launch_gemm_batch_dispatch(const void* W, uint32_t ggml_type,
+                                const float* X, block_q8_1* X_q8_scratch,
+                                float* Y, int B, int M, int K,
+                                cudaStream_t stream = nullptr);
+
 }  // namespace emberlite

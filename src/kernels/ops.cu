@@ -1291,6 +1291,87 @@ void launch_gqa_decode_q8kv_dev(const float* q,
 }
 
 // =============================================================================
+// 9. Phase 5: Batched Multi-Token Ops (B <= 8) for Speculative Verification
+// =============================================================================
+
+__global__ void rmsnorm_f32_batch_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ w,
+                                         float* __restrict__ y,
+                                         int dim, float eps) {
+    const int s = blockIdx.x;
+    const float* xs = x + static_cast<size_t>(s) * dim;
+    float* ys = y + static_cast<size_t>(s) * dim;
+
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float v = xs[i];
+        ss = fmaf(v, v, ss);
+    }
+    const float total_ss = block_reduce_sum(ss);
+    __shared__ float inv_rms;
+    if (threadIdx.x == 0) inv_rms = rsqrtf(total_ss / static_cast<float>(dim) + eps);
+    __syncthreads();
+    const float scale = inv_rms;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        ys[i] = xs[i] * scale * w[i];
+    }
+}
+
+void launch_rmsnorm_f32_batch(const float* x, const float* weight, float* y,
+                              int B, int dim, float eps, cudaStream_t stream) {
+    rmsnorm_f32_batch_kernel<<<B, 256, 0, stream>>>(x, weight, y, dim, eps);
+}
+
+__global__ void add_bias_batch_f32_kernel(float* __restrict__ dst,
+                                          const float* __restrict__ bias,
+                                          int B, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = B * dim;
+    if (i < total) dst[i] += bias[i % dim];
+}
+
+void launch_add_bias_batch_f32(float* dst, const float* bias, int B, int dim, cudaStream_t stream) {
+    const int total = B * dim;
+    constexpr int kThreads = 256;
+    add_bias_batch_f32_kernel<<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        dst, bias, B, dim);
+}
+
+__global__ void argmax_f32_batch_kernel(const float* __restrict__ logits, int vocab_size,
+                                        int* __restrict__ out_ids) {
+    __shared__ float sm_val[256];
+    __shared__ int sm_idx[256];
+    const int s = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(s) * vocab_size;
+    float best_v = -FLT_MAX;
+    int best_i = 0;
+    for (int i = tid; i < vocab_size; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    sm_val[tid] = best_v;
+    sm_idx[tid] = best_i;
+    __syncthreads();
+    for (int st = blockDim.x >> 1; st > 0; st >>= 1) {
+        if (tid < st && sm_val[tid + st] > sm_val[tid]) {
+            sm_val[tid] = sm_val[tid + st];
+            sm_idx[tid] = sm_idx[tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_ids[s] = sm_idx[0];
+}
+
+void launch_argmax_f32_batch(const float* logits, int B, int vocab_size, int* out_ids,
+                             cudaStream_t stream) {
+    argmax_f32_batch_kernel<<<B, 256, 0, stream>>>(logits, vocab_size, out_ids);
+}
+
+// =============================================================================
 // CPU Reference Implementations
 // =============================================================================
 

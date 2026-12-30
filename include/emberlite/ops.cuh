@@ -140,6 +140,15 @@ void launch_gqa_decode_q8kv_dev(const float* q,
                                 int head_dim, const int* d_pos,
                                 cudaStream_t stream = nullptr);
 
+// Phase 5: Batched multi-token Transformer ops (B <= 8) for speculative verification
+void launch_rmsnorm_f32_batch(const float* x, const float* weight, float* y,
+                              int B, int dim, float eps = 1e-6f,
+                              cudaStream_t stream = nullptr);
+void launch_add_bias_batch_f32(float* dst, const float* bias, int B, int dim,
+                               cudaStream_t stream = nullptr);
+void launch_argmax_f32_batch(const float* logits, int B, int vocab_size, int* out_ids,
+                             cudaStream_t stream = nullptr);
+
 // CPU reference implementations for numerical parity tests
 void rmsnorm_cpu_ref(const float* x, const float* weight, float* y,
                      int dim, float eps = 1e-6f);

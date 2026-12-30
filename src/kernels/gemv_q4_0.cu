@@ -1309,4 +1309,150 @@ bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
     }
 }
 
+// =============================================================================
+// Kernel 8: Phase 5 Batched Multi-Token GEMM (B <= 8, Single Weight Read)
+// =============================================================================
+
+template <int kWarpsPerBlock, int kMaxB>
+__global__ void gemm_q4_0_q8_1_batch_kernel(const block_q4_0* __restrict__ W,
+                                            const block_q8_1* __restrict__ X_q8,
+                                            float* __restrict__ Y,
+                                            int B, int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (row >= M) return;
+
+    float acc[kMaxB];
+#pragma unroll
+    for (int s = 0; s < kMaxB; ++s) acc[s] = 0.0f;
+
+    const block_q4_0* w_row = W + static_cast<size_t>(row) * nb;
+    for (int b = lane; b < nb; b += 32) {
+        const block_q4_0* wb = w_row + b;
+        const float d_w = __half2float(wb->d);
+        const uint32_t q0 = load_u32_unaligned2(wb->qs + 0);
+        const uint32_t q1 = load_u32_unaligned2(wb->qs + 4);
+        const uint32_t q2 = load_u32_unaligned2(wb->qs + 8);
+        const uint32_t q3 = load_u32_unaligned2(wb->qs + 12);
+        const int ql0 = static_cast<int>(q0 & 0x0F0F0F0Fu);
+        const int ql1 = static_cast<int>(q1 & 0x0F0F0F0Fu);
+        const int ql2 = static_cast<int>(q2 & 0x0F0F0F0Fu);
+        const int ql3 = static_cast<int>(q3 & 0x0F0F0F0Fu);
+        const int qh0 = static_cast<int>((q0 >> 4) & 0x0F0F0F0Fu);
+        const int qh1 = static_cast<int>((q1 >> 4) & 0x0F0F0F0Fu);
+        const int qh2 = static_cast<int>((q2 >> 4) & 0x0F0F0F0Fu);
+        const int qh3 = static_cast<int>((q3 >> 4) & 0x0F0F0F0Fu);
+
+        for (int s = 0; s < B; ++s) {
+            const block_q8_1 xb = X_q8[static_cast<size_t>(s) * nb + b];
+            const float2 ds_x = __half22float2(xb.ds);
+            const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+            int dot = 0;
+            dot = __dp4a(ql0, xq[0], dot);
+            dot = __dp4a(ql1, xq[1], dot);
+            dot = __dp4a(ql2, xq[2], dot);
+            dot = __dp4a(ql3, xq[3], dot);
+            dot = __dp4a(qh0, xq[4], dot);
+            dot = __dp4a(qh1, xq[5], dot);
+            dot = __dp4a(qh2, xq[6], dot);
+            dot = __dp4a(qh3, xq[7], dot);
+            acc[s] = fmaf(d_w, fmaf(ds_x.x, static_cast<float>(dot), -8.0f * ds_x.y), acc[s]);
+        }
+    }
+
+    for (int s = 0; s < B; ++s) {
+        const float val = warp_reduce_sum(acc[s]);
+        if (lane == 0) Y[static_cast<size_t>(s) * M + row] = val;
+    }
+}
+
+template <int kWarpsPerBlock, int kMaxB>
+__global__ void gemm_q6_k_batch_kernel(const block_q6_K* __restrict__ W,
+                                       const float* __restrict__ X,
+                                       float* __restrict__ Y,
+                                       int B, int M, int nb, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kWarpsPerBlock + warp_id;
+    if (row >= M) return;
+
+    float acc[kMaxB];
+#pragma unroll
+    for (int s = 0; s < kMaxB; ++s) acc[s] = 0.0f;
+
+    const block_q6_K* row_ptr = W + static_cast<size_t>(row) * nb;
+    for (int b = 0; b < nb; ++b) {
+        const block_q6_K* blk = row_ptr + b;
+        const float d = __half2float(blk->d);
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* ql = blk->ql + n * 64;
+            const uint8_t* qh = blk->qh + n * 32;
+            const int8_t* sc = blk->scales + n * 8;
+            const int l = lane;
+            const int is = l >> 4;
+            const float w1 = d * static_cast<float>(sc[is + 0]) *
+                             static_cast<float>(static_cast<int8_t>((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32);
+            const float w2 = d * static_cast<float>(sc[is + 2]) *
+                             static_cast<float>(static_cast<int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32);
+            const float w3 = d * static_cast<float>(sc[is + 4]) *
+                             static_cast<float>(static_cast<int8_t>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+            const float w4 = d * static_cast<float>(sc[is + 6]) *
+                             static_cast<float>(static_cast<int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+
+            const int x_off = b * QK_K + n * 128 + l;
+            for (int s = 0; s < B; ++s) {
+                const float* xn = X + static_cast<size_t>(s) * K + x_off;
+                float v = acc[s];
+                v = fmaf(w1, xn[0], v);
+                v = fmaf(w2, xn[32], v);
+                v = fmaf(w3, xn[64], v);
+                v = fmaf(w4, xn[96], v);
+                acc[s] = v;
+            }
+        }
+    }
+
+    for (int s = 0; s < B; ++s) {
+        const float val = warp_reduce_sum(acc[s]);
+        if (lane == 0) Y[static_cast<size_t>(s) * M + row] = val;
+    }
+}
+
+bool launch_gemm_batch_dispatch(const void* W, uint32_t ggml_type,
+                                const float* X, block_q8_1* X_q8_scratch,
+                                float* Y, int B, int M, int K,
+                                cudaStream_t stream) {
+    if (B <= 1) {
+        return launch_gemv_dispatch(W, ggml_type, X, X_q8_scratch, Y, M, K, stream);
+    }
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kMaxB = 8;
+    if (B <= kMaxB && ggml_type == 2) {  // Q4_0 single-weight-read batched GEMM
+        launch_quantize_x_q8_1(X, X_q8_scratch, B * K, stream);
+        const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+        gemm_q4_0_q8_1_batch_kernel<kWarpsPerBlock, kMaxB>
+            <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                static_cast<const block_q4_0*>(W), X_q8_scratch, Y, B, M, K / QK4_0);
+        return true;
+    }
+    if (B <= kMaxB && ggml_type == 14) {  // Q6_K single-weight-read batched GEMM
+        const int blocks = (M + kWarpsPerBlock - 1) / kWarpsPerBlock;
+        gemm_q6_k_batch_kernel<kWarpsPerBlock, kMaxB>
+            <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
+                static_cast<const block_q6_K*>(W), X, Y, B, M, K / QK_K, K);
+        return true;
+    }
+    // Fallback for other quant types: sequential GEMV per token in batch
+    for (int s = 0; s < B; ++s) {
+        if (!launch_gemv_dispatch(W, ggml_type,
+                                  X + static_cast<size_t>(s) * K, X_q8_scratch,
+                                  Y + static_cast<size_t>(s) * M, M, K, stream)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace emberlite

@@ -197,6 +197,15 @@ TransformerModel::~TransformerModel() {
 }
 
 void TransformerModel::free_all() {
+    if (verify_graph_exec_ != nullptr) {
+        cudaGraphExecDestroy(verify_graph_exec_);
+        verify_graph_exec_ = nullptr;
+    }
+    if (verify_graph_ != nullptr) {
+        cudaGraphDestroy(verify_graph_);
+        verify_graph_ = nullptr;
+    }
+    verify_graph_B_ = 0;
     if (decode_graph_exec_ != nullptr) {
         cudaGraphExecDestroy(decode_graph_exec_);
         decode_graph_exec_ = nullptr;
@@ -295,6 +304,23 @@ void TransformerModel::free_all() {
     safe_free(d_stage_down_);
     safe_free(d_slot_ids_);
     safe_free(d_step_params_);
+    safe_free(d_bx_);
+    safe_free(d_bxb_);
+    safe_free(d_bxb2_);
+    safe_free(d_bq_);
+    safe_free(d_bk_);
+    safe_free(d_bv_);
+    safe_free(d_batt_);
+    safe_free(d_bgate_);
+    safe_free(d_bup_);
+    safe_free(d_bffn_);
+    safe_free(d_blogits_);
+    safe_free(d_bx_q8_);
+    safe_free(d_bargmax_);
+    safe_free(d_verify_toks_);
+    safe_free(d_verify_pos_);
+    if (h_verify_toks_ != nullptr) { cudaFreeHost(h_verify_toks_); h_verify_toks_ = nullptr; }
+    if (h_verify_pos_ != nullptr) { cudaFreeHost(h_verify_pos_); h_verify_pos_ = nullptr; }
     if (h_step_params_ != nullptr) {
         cudaFreeHost(h_step_params_);
         h_step_params_ = nullptr;
@@ -1087,6 +1113,278 @@ int TransformerModel::forward_argmax(int token_id, int pos) {
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     return next_id;
+}
+
+void TransformerModel::ensure_verify_batch_buffers() {
+    if (d_bx_ != nullptr) return;
+    const int B = kMaxVerifyBatch;
+    const int H = cfg_.hidden_dim;
+    const int F = std::max(1, cfg_.ffn_dim);
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+    const int max_k = std::max({H, F, q_dim});
+
+    CUDA_CHECK(cudaMalloc(&d_bx_, static_cast<size_t>(B) * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bxb_, static_cast<size_t>(B) * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bxb2_, static_cast<size_t>(B) * H * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bq_, static_cast<size_t>(B) * q_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bk_, static_cast<size_t>(B) * kv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bv_, static_cast<size_t>(B) * kv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_batt_, static_cast<size_t>(B) * q_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bgate_, static_cast<size_t>(B) * F * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bup_, static_cast<size_t>(B) * F * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bffn_, static_cast<size_t>(B) * F * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_blogits_, static_cast<size_t>(B) * cfg_.vocab_size * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_bx_q8_, static_cast<size_t>(B) * (max_k / QK8_1) * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMalloc(&d_bargmax_, B * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_verify_toks_, B * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_verify_pos_, B * sizeof(int)));
+    CUDA_CHECK(cudaHostAlloc(&h_verify_toks_, B * sizeof(int), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_verify_pos_, B * sizeof(int), cudaHostAllocDefault));
+}
+
+void TransformerModel::forward_verify_graph_body_dev(int B) {
+    const int H = cfg_.hidden_dim;
+    const int F = cfg_.ffn_dim;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+
+    for (int s = 0; s < B; ++s) {
+        launch_embed_lookup_dev(token_embd_.data, token_embd_.type, d_verify_toks_ + s, H,
+                                d_bx_ + static_cast<size_t>(s) * H, stream_);
+    }
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& L = layers_[l];
+        launch_rmsnorm_f32_batch(d_bx_, static_cast<const float*>(L.attn_norm.data),
+                                 d_bxb_, B, H, cfg_.rms_eps, stream_);
+        launch_gemm_batch_dispatch(L.wq.data, L.wq.type, d_bxb_, d_bx_q8_, d_bq_, B, q_dim, H, stream_);
+        launch_gemm_batch_dispatch(L.wk.data, L.wk.type, d_bxb_, d_bx_q8_, d_bk_, B, kv_dim, H, stream_);
+        launch_gemm_batch_dispatch(L.wv.data, L.wv.type, d_bxb_, d_bx_q8_, d_bv_, B, kv_dim, H, stream_);
+
+        if (L.bq.data) launch_add_bias_batch_f32(d_bq_, static_cast<const float*>(L.bq.data), B, q_dim, stream_);
+        if (L.bk.data) launch_add_bias_batch_f32(d_bk_, static_cast<const float*>(L.bk.data), B, kv_dim, stream_);
+        if (L.bv.data) launch_add_bias_batch_f32(d_bv_, static_cast<const float*>(L.bv.data), B, kv_dim, stream_);
+
+        for (int s = 0; s < B; ++s) {
+            float* qs = d_bq_ + static_cast<size_t>(s) * q_dim;
+            float* ks = d_bk_ + static_cast<size_t>(s) * kv_dim;
+            float* vs = d_bv_ + static_cast<size_t>(s) * kv_dim;
+            float* atts = d_batt_ + static_cast<size_t>(s) * q_dim;
+            const int* d_p = d_verify_pos_ + s;
+
+            if (L.q_norm.data) {
+                if (L.q_norm.rows == cfg_.head_dim) {
+                    launch_rmsnorm_heads_f32(qs, static_cast<const float*>(L.q_norm.data),
+                                             cfg_.n_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+                } else {
+                    launch_rmsnorm_f32(qs, static_cast<const float*>(L.q_norm.data),
+                                       qs, q_dim, cfg_.rms_eps, stream_);
+                }
+            }
+            if (L.k_norm.data) {
+                if (L.k_norm.rows == cfg_.head_dim) {
+                    launch_rmsnorm_heads_f32(ks, static_cast<const float*>(L.k_norm.data),
+                                             cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+                } else {
+                    launch_rmsnorm_f32(ks, static_cast<const float*>(L.k_norm.data),
+                                       ks, kv_dim, cfg_.rms_eps, stream_);
+                }
+            }
+
+            if (cfg_.rope_neox) {
+                launch_rope_neox_f32_dev(qs, ks, cfg_.n_heads, cfg_.n_kv_heads,
+                                         cfg_.head_dim, d_p, cfg_.rope_freq_base, stream_);
+            } else {
+                launch_rope_norm_f32_dev(qs, ks, cfg_.n_heads, cfg_.n_kv_heads,
+                                         cfg_.head_dim, d_p, cfg_.rope_freq_base, stream_);
+            }
+
+            if (kv_q8_) {
+                launch_kv_cache_write_q8_dev(ks, vs, k_cache_q8_[l], k_scale_q8_[l],
+                                             v_cache_q8_[l], v_scale_q8_[l],
+                                             cfg_.n_kv_heads, cfg_.head_dim, d_p, stream_);
+                launch_gqa_decode_q8kv_dev(qs, k_cache_q8_[l], k_scale_q8_[l],
+                                           v_cache_q8_[l], v_scale_q8_[l], atts,
+                                           cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                           d_p, stream_);
+            } else {
+                launch_kv_cache_write_f16_dev(ks, vs, k_cache_[l], v_cache_[l],
+                                              cfg_.n_kv_heads, cfg_.head_dim, d_p, stream_);
+                launch_gqa_decode_f16kv_dev(qs, k_cache_[l], v_cache_[l], atts,
+                                            cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                            d_p, stream_);
+            }
+        }
+
+        launch_gemm_batch_dispatch(L.wo.data, L.wo.type, d_batt_, d_bx_q8_, d_bxb2_, B, H, q_dim, stream_);
+        launch_add_f32(d_bx_, d_bxb2_, B * H, stream_);
+
+        launch_rmsnorm_f32_batch(d_bx_, static_cast<const float*>(L.ffn_norm.data),
+                                 d_bxb_, B, H, cfg_.rms_eps, stream_);
+        launch_gemm_batch_dispatch(L.w_gate.data, L.w_gate.type, d_bxb_, d_bx_q8_, d_bgate_, B, F, H, stream_);
+        launch_gemm_batch_dispatch(L.w_up.data, L.w_up.type, d_bxb_, d_bx_q8_, d_bup_, B, F, H, stream_);
+        launch_swiglu_f32(d_bgate_, d_bup_, d_bffn_, B * F, stream_);
+        launch_gemm_batch_dispatch(L.w_down.data, L.w_down.type, d_bffn_, d_bx_q8_, d_bxb2_, B, H, F, stream_);
+        launch_add_f32(d_bx_, d_bxb2_, B * H, stream_);
+    }
+
+    launch_rmsnorm_f32_batch(d_bx_, static_cast<const float*>(output_norm_.data),
+                             d_bxb_, B, H, cfg_.rms_eps, stream_);
+    launch_gemm_batch_dispatch(output_weight_.data, output_weight_.type,
+                               d_bxb_, d_bx_q8_, d_blogits_, B, cfg_.vocab_size, H, stream_);
+    launch_argmax_f32_batch(d_blogits_, B, cfg_.vocab_size, d_bargmax_, stream_);
+}
+
+std::vector<int> TransformerModel::forward_verify_batch(const std::vector<int>& tokens, int start_pos) {
+    const int B = static_cast<int>(tokens.size());
+    std::vector<int> preds(B, 0);
+    if (!loaded_ || B <= 0 || B > kMaxVerifyBatch || start_pos + B > cfg_.max_seq_len) {
+        return preds;
+    }
+    if (B == 1 || cfg_.n_experts > 0) {
+        for (int s = 0; s < B; ++s) {
+            preds[s] = forward_argmax(tokens[s], start_pos + s);
+        }
+        return preds;
+    }
+
+    ensure_verify_batch_buffers();
+
+    if (use_cuda_graph_) {
+        for (int s = 0; s < B; ++s) {
+            h_verify_toks_[s] = tokens[s];
+            h_verify_pos_[s] = start_pos + s;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_verify_toks_, h_verify_toks_, B * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_verify_pos_, h_verify_pos_, B * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream_));
+
+        if (verify_graph_exec_ == nullptr || verify_graph_B_ != B) {
+            if (verify_graph_exec_ != nullptr) {
+                cudaGraphExecDestroy(verify_graph_exec_);
+                verify_graph_exec_ = nullptr;
+            }
+            if (verify_graph_ != nullptr) {
+                cudaGraphDestroy(verify_graph_);
+                verify_graph_ = nullptr;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+            forward_verify_graph_body_dev(B);
+            CUDA_CHECK(cudaStreamEndCapture(stream_, &verify_graph_));
+            CUDA_CHECK(cudaGraphInstantiate(&verify_graph_exec_, verify_graph_, nullptr, nullptr, 0));
+            verify_graph_B_ = B;
+        }
+
+        CUDA_CHECK(cudaGraphLaunch(verify_graph_exec_, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(preds.data(), d_bargmax_, B * sizeof(int),
+                                   cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        return preds;
+    }
+
+    const int H = cfg_.hidden_dim;
+    const int F = cfg_.ffn_dim;
+    const int q_dim = cfg_.n_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+
+    // 1. Token embeddings for all B tokens
+    for (int s = 0; s < B; ++s) {
+        launch_embed_lookup(token_embd_.data, token_embd_.type, tokens[s], H,
+                            d_bx_ + static_cast<size_t>(s) * H, stream_);
+    }
+
+    // 2. All Transformer layers (single weight read per projection across all B tokens!)
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& L = layers_[l];
+
+        launch_rmsnorm_f32_batch(d_bx_, static_cast<const float*>(L.attn_norm.data),
+                                 d_bxb_, B, H, cfg_.rms_eps, stream_);
+
+        launch_gemm_batch_dispatch(L.wq.data, L.wq.type, d_bxb_, d_bx_q8_, d_bq_, B, q_dim, H, stream_);
+        launch_gemm_batch_dispatch(L.wk.data, L.wk.type, d_bxb_, d_bx_q8_, d_bk_, B, kv_dim, H, stream_);
+        launch_gemm_batch_dispatch(L.wv.data, L.wv.type, d_bxb_, d_bx_q8_, d_bv_, B, kv_dim, H, stream_);
+
+        if (L.bq.data) launch_add_bias_batch_f32(d_bq_, static_cast<const float*>(L.bq.data), B, q_dim, stream_);
+        if (L.bk.data) launch_add_bias_batch_f32(d_bk_, static_cast<const float*>(L.bk.data), B, kv_dim, stream_);
+        if (L.bv.data) launch_add_bias_batch_f32(d_bv_, static_cast<const float*>(L.bv.data), B, kv_dim, stream_);
+
+        for (int s = 0; s < B; ++s) {
+            float* qs = d_bq_ + static_cast<size_t>(s) * q_dim;
+            float* ks = d_bk_ + static_cast<size_t>(s) * kv_dim;
+            float* vs = d_bv_ + static_cast<size_t>(s) * kv_dim;
+            float* atts = d_batt_ + static_cast<size_t>(s) * q_dim;
+            const int p = start_pos + s;
+
+            if (L.q_norm.data) {
+                if (L.q_norm.rows == cfg_.head_dim) {
+                    launch_rmsnorm_heads_f32(qs, static_cast<const float*>(L.q_norm.data),
+                                             cfg_.n_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+                } else {
+                    launch_rmsnorm_f32(qs, static_cast<const float*>(L.q_norm.data),
+                                       qs, q_dim, cfg_.rms_eps, stream_);
+                }
+            }
+            if (L.k_norm.data) {
+                if (L.k_norm.rows == cfg_.head_dim) {
+                    launch_rmsnorm_heads_f32(ks, static_cast<const float*>(L.k_norm.data),
+                                             cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+                } else {
+                    launch_rmsnorm_f32(ks, static_cast<const float*>(L.k_norm.data),
+                                       ks, kv_dim, cfg_.rms_eps, stream_);
+                }
+            }
+
+            if (cfg_.rope_neox) {
+                launch_rope_neox_f32(qs, ks, cfg_.n_heads, cfg_.n_kv_heads,
+                                     cfg_.head_dim, p, cfg_.rope_freq_base, stream_);
+            } else {
+                launch_rope_norm_f32(qs, ks, cfg_.n_heads, cfg_.n_kv_heads,
+                                     cfg_.head_dim, p, cfg_.rope_freq_base, stream_);
+            }
+
+            if (kv_q8_) {
+                launch_kv_cache_write_q8(ks, vs, k_cache_q8_[l], k_scale_q8_[l],
+                                         v_cache_q8_[l], v_scale_q8_[l],
+                                         cfg_.n_kv_heads, cfg_.head_dim, p, stream_);
+                launch_gqa_decode_q8kv(qs, k_cache_q8_[l], k_scale_q8_[l],
+                                       v_cache_q8_[l], v_scale_q8_[l], atts,
+                                       cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                       p + 1, stream_);
+            } else {
+                launch_kv_cache_write_f16(ks, vs, k_cache_[l], v_cache_[l],
+                                          cfg_.n_kv_heads, cfg_.head_dim, p, stream_);
+                launch_gqa_decode_f16kv(qs, k_cache_[l], v_cache_[l], atts,
+                                        cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
+                                        p + 1, stream_);
+            }
+        }
+
+        launch_gemm_batch_dispatch(L.wo.data, L.wo.type, d_batt_, d_bx_q8_, d_bxb2_, B, H, q_dim, stream_);
+        launch_add_f32(d_bx_, d_bxb2_, B * H, stream_);
+
+        launch_rmsnorm_f32_batch(d_bx_, static_cast<const float*>(L.ffn_norm.data),
+                                 d_bxb_, B, H, cfg_.rms_eps, stream_);
+        launch_gemm_batch_dispatch(L.w_gate.data, L.w_gate.type, d_bxb_, d_bx_q8_, d_bgate_, B, F, H, stream_);
+        launch_gemm_batch_dispatch(L.w_up.data, L.w_up.type, d_bxb_, d_bx_q8_, d_bup_, B, F, H, stream_);
+        launch_swiglu_f32(d_bgate_, d_bup_, d_bffn_, B * F, stream_);
+        launch_gemm_batch_dispatch(L.w_down.data, L.w_down.type, d_bffn_, d_bx_q8_, d_bxb2_, B, H, F, stream_);
+        launch_add_f32(d_bx_, d_bxb2_, B * H, stream_);
+    }
+
+    // 3. Final RMSNorm + batched LM head + batched argmax
+    launch_rmsnorm_f32_batch(d_bx_, static_cast<const float*>(output_norm_.data),
+                             d_bxb_, B, H, cfg_.rms_eps, stream_);
+    launch_gemm_batch_dispatch(output_weight_.data, output_weight_.type,
+                               d_bxb_, d_bx_q8_, d_blogits_, B, cfg_.vocab_size, H, stream_);
+    launch_argmax_f32_batch(d_blogits_, B, cfg_.vocab_size, d_bargmax_, stream_);
+
+    CUDA_CHECK(cudaMemcpyAsync(preds.data(), d_bargmax_, B * sizeof(int),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return preds;
 }
 
 }  // namespace emberlite

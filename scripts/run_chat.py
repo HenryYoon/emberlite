@@ -70,7 +70,8 @@ def format_prompt(messages: list[dict], template: str) -> str:
 
 class EmberliteWorker:
     def __init__(self, bin_path: str, model_path: str, max_ctx: int, eos_csv: str,
-                 vram_budget_mb: int, lru_cache_mb: int, no_cuda_graph: bool, kv_q8: bool, use_wsl: bool):
+                 vram_budget_mb: int, lru_cache_mb: int, no_cuda_graph: bool, kv_q8: bool,
+                 draft_model: str, draft_k: int, spec_ngram: bool, use_wsl: bool):
         cmd = (
             ["wsl", "-d", "Ubuntu-22.04", "--", bin_path]
             if use_wsl
@@ -81,9 +82,14 @@ class EmberliteWorker:
             "--max-ctx", str(max_ctx),
             "--vram-budget-mb", str(vram_budget_mb),
             "--lru-cache-mb", str(lru_cache_mb),
+            "--draft-k", str(draft_k),
             "--eos", eos_csv,
             "--serve-stdio",
         ]
+        if draft_model:
+            cmd += ["--draft-model", draft_model]
+        if spec_ngram:
+            cmd.append("--spec-ngram")
         if no_cuda_graph:
             cmd.append("--no-cuda-graph")
         if kv_q8:
@@ -260,12 +266,16 @@ def main():
     ap.add_argument("--lru-cache-mb", type=int, default=3072)
     ap.add_argument("--no-cuda-graph", action="store_true")
     ap.add_argument("--kv-q8", action="store_true")
+    ap.add_argument("--draft-model", default="")
+    ap.add_argument("--draft-k", type=int, default=4)
+    ap.add_argument("--spec-ngram", action="store_true")
     args = ap.parse_args()
 
     use_wsl = os.name == "nt"
     tok = ensure_tokenizer(Path(args.tokenizer))
     worker = EmberliteWorker(args.bin, args.model, args.max_ctx, args.eos,
-                             args.vram_budget_mb, args.lru_cache_mb, args.no_cuda_graph, args.kv_q8, use_wsl)
+                             args.vram_budget_mb, args.lru_cache_mb, args.no_cuda_graph,
+                             args.kv_q8, args.draft_model, args.draft_k, args.spec_ngram, use_wsl)
     try:
         if args.serve:
             run_openai_server(worker, tok, args.host, args.port, args.model_id, args.chat_template)
@@ -279,12 +289,18 @@ def main():
             print("\n=== emberlite Output ===")
             print(text)
             print("\n=== Stats ===")
+            extra = ""
+            if stats.get("spec_drafted", 0) > 0:
+                extra = (
+                    f" | Spec Accept: {stats.get('spec_acc_pct', 0):.1f}% "
+                    f"({int(stats.get('spec_accepted', 0))}/{int(stats.get('spec_drafted', 0))})"
+                )
             print(
                 f"Prefill: {int(stats.get('prefill_tok', 0))} tok in {stats.get('prefill_ms', 0):.2f} ms "
                 f"({stats.get('prefill_tps', 0):.2f} tok/s) | "
                 f"Decode: {int(stats.get('gen_tok', 0))} tok in {stats.get('decode_ms', 0):.2f} ms "
                 f"({stats.get('decode_tps', 0):.2f} tok/s) | "
-                f"LRU Hit: {stats.get('lru_hit_pct', 0):.1f}%"
+                f"LRU Hit: {stats.get('lru_hit_pct', 0):.1f}%{extra}"
             )
     finally:
         worker.close()

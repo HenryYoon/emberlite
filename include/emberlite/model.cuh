@@ -101,6 +101,11 @@ public:
     // Runs forward(token_id, pos, true) + GPU argmax and returns the predicted next token ID.
     int forward_argmax(int token_id, int pos);
 
+    // Phase 5: Batched multi-token verification (B <= 8) for lossless speculative decoding.
+    // Processes tokens[0..B-1] at positions start_pos..start_pos+B-1 in a single weight-read
+    // pass (causal attention) and returns B argmax next-token predictions.
+    std::vector<int> forward_verify_batch(const std::vector<int>& tokens, int start_pos);
+
     void set_use_cuda_graph(bool enabled) { use_cuda_graph_ = enabled; }
     bool cuda_graph_active() const { return decode_graph_exec_ != nullptr; }
     bool kv_is_q8() const { return kv_q8_; }
@@ -194,6 +199,31 @@ private:
     int* h_step_params_ = nullptr;  // pinned host [2]
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
+
+    // Phase 5: Batched verification scratch buffers (allocated lazily on first verify call, B <= 8)
+    static constexpr int kMaxVerifyBatch = 8;
+    float* d_bx_ = nullptr;
+    float* d_bxb_ = nullptr;
+    float* d_bxb2_ = nullptr;
+    float* d_bq_ = nullptr;
+    float* d_bk_ = nullptr;
+    float* d_bv_ = nullptr;
+    float* d_batt_ = nullptr;
+    float* d_bgate_ = nullptr;
+    float* d_bup_ = nullptr;
+    float* d_bffn_ = nullptr;
+    float* d_blogits_ = nullptr;
+    block_q8_1* d_bx_q8_ = nullptr;
+    int* d_bargmax_ = nullptr;
+    int* d_verify_toks_ = nullptr;  // [kMaxVerifyBatch]
+    int* d_verify_pos_ = nullptr;   // [kMaxVerifyBatch]
+    int* h_verify_toks_ = nullptr;  // pinned [kMaxVerifyBatch]
+    int* h_verify_pos_ = nullptr;   // pinned [kMaxVerifyBatch]
+    cudaGraph_t verify_graph_ = nullptr;
+    cudaGraphExec_t verify_graph_exec_ = nullptr;
+    int verify_graph_B_ = 0;
+    void ensure_verify_batch_buffers();
+    void forward_verify_graph_body_dev(int B);
 
     void forward_graph_body_dev();
 
