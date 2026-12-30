@@ -105,7 +105,7 @@ void launch_rope_norm_f32_dev(float* q, float* k,
 void launch_kv_cache_write_f16_dev(const float* k, const float* v,
                                    half* k_cache, half* v_cache,
                                    int n_kv_heads, int head_dim, const int* d_pos,
-                                   cudaStream_t stream = nullptr);
+                                   cudaStream_t stream = nullptr, int kv_cap = 0);
 void launch_gqa_decode_f16kv_dev(const float* q,
                                  const half* k_cache,
                                  const half* v_cache,
@@ -124,7 +124,7 @@ void launch_kv_cache_write_q8_dev(const float* k, const float* v,
                                   int8_t* k_cache, half* k_scale,
                                   int8_t* v_cache, half* v_scale,
                                   int n_kv_heads, int head_dim, const int* d_pos,
-                                  cudaStream_t stream = nullptr);
+                                  cudaStream_t stream = nullptr, int kv_cap = 0);
 void launch_gqa_decode_q8kv(const float* q,
                             const int8_t* k_cache, const half* k_scale,
                             const int8_t* v_cache, const half* v_scale,
@@ -170,16 +170,30 @@ void launch_rope_neox_freqs_f32(float* q, float* k,
                                 int n_heads, int n_kv_heads, int head_dim,
                                 int pos, float freq_base, const float* d_rope_freqs,
                                 cudaStream_t stream = nullptr);
+void launch_rope_neox_freqs_f32_dev(float* q, float* k,
+                                    int n_heads, int n_kv_heads, int head_dim,
+                                    const int* d_pos, float freq_base, const float* d_rope_freqs,
+                                    cudaStream_t stream = nullptr);
 void launch_gqa_decode_f16kv_ex(const float* q, const half* k_cache, const half* v_cache,
                                 float* out, int n_heads, int n_kv_heads, int head_dim,
                                 int start_t, int seq_len, float attn_scale,
-                                cudaStream_t stream = nullptr);
+                                int kv_cap = 0, cudaStream_t stream = nullptr);
+void launch_gqa_decode_f16kv_ex_dev(const float* q, const half* k_cache, const half* v_cache,
+                                    float* out, int n_heads, int n_kv_heads, int head_dim,
+                                    const int* d_pos, int sliding_window, float attn_scale,
+                                    int kv_cap = 0, cudaStream_t stream = nullptr);
 void launch_gqa_decode_q8kv_ex(const float* q,
                                const int8_t* k_cache, const half* k_scale,
                                const int8_t* v_cache, const half* v_scale,
                                float* out, int n_heads, int n_kv_heads, int head_dim,
                                int start_t, int seq_len, float attn_scale,
-                               cudaStream_t stream = nullptr);
+                               int kv_cap = 0, cudaStream_t stream = nullptr);
+void launch_gqa_decode_q8kv_ex_dev(const float* q,
+                                   const int8_t* k_cache, const half* k_scale,
+                                   const int8_t* v_cache, const half* v_scale,
+                                   float* out, int n_heads, int n_kv_heads, int head_dim,
+                                   const int* d_pos, int sliding_window, float attn_scale,
+                                   int kv_cap = 0, cudaStream_t stream = nullptr);
 void launch_moe_router_topk_scaled_f32(const float* logits, int n_experts, int top_k,
                                        bool norm_weights, const float* expert_scales,
                                        int* out_ids, float* out_weights,

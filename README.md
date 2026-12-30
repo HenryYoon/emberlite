@@ -49,7 +49,10 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 | `MoE Router Softmax + Top-K (64E / top-8)` | 12.6 | `0.000000` | `ids=EXACT` | PASS |
 | `Q4_K × Q8_1 __dp4a GEMV (4096×4096)` | 46.6 (`203.1 GB/s`) | — | `0.999993` | PASS |
 | `Q5_K × Q8_1 __dp4a GEMV (4096×4096)` | 53.6 (`215.7 GB/s`) | — | `0.999999` | PASS |
-| `Q5_0 × Q8_1 __dp4a GEMV (2816×704, 2B-aligned)` | 60.8 | — | `0.999986` | PASS |
+| `Q5_0 × Q8_1 __dp4a GEMV (2816×704, 2B-aligned)` | 23.1 | — | `0.999986` | PASS |
+| `IQ4_NL × Q8_1 __dp4a GEMV (2816×704, __ldg LUT)` | 24.8 | — | `0.999986` | PASS |
+| `IQ2_XS × Q8_1 __dp4a GEMV (1408×2816, sub32 + __ldg)` | 22.0 | — | `0.999985` | PASS |
+| `IQ3_XXS × Q8_1 __dp4a GEMV (1408×2816, sub32 + __ldg)` | 23.1 | — | `0.999985` | PASS |
 
 *(Baseline single-block-per-head GQA hits `15.8 GB/s` at `seq=8192` — establishing the exact baseline to beat with split-K FlashDecoding in Phase 3.)*
 
@@ -63,7 +66,8 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 | **`OLMoE-1B-7B` (Graph + Q8 KV)** | `olmoe` MoE 64E/top-8 (`CUDA Graph` + `Q8 KV`) | **1.3B / 6.9B** | `3760 MiB` VRAM + **`130.0 MiB` Q8 KV** | **`87.19 tok/s`** | **`275.06 tok/s` (2.48×)** |
 | `Qwen3-30B-A3B` *(No LRU)* | `qwen3moe` MoE 128E/top-8 (`Q4_K`+`Q5_K`+`Q6_K`) | 3.0B / 30B | `9514 MiB` VRAM + `7128 MiB` Pinned RAM (22/48L) | `9.02 tok/s` | `9.39 tok/s` |
 | **`Qwen3-30B-A3B` (+ GPU LRU Cache)** | `qwen3moe` MoE 128E/top-8 (`3860 MiB` LRU = `1525` slots, **`84.7%` hit**) | **3.0B / 30B** | `5626 + 3860 MiB` VRAM + `11016 MiB` Pinned RAM (34/48L) | **`16.84 tok/s`** | **`24.29 tok/s` (2.59×)** |
-| **`Gemma-4-26B-A4B-It` (+ GPU LRU + Q8 KV)** | `gemma4` MoE 128E/top-8 (dual `d=256/512`, SWA `1024`, `K=V`, `GeGLU`, ProRoPE, `Q4_K`+`Q5_0`+`Q8_0`, **`85.8%` hit**) | **4.0B / 26B** | `5968 + 2928 MiB` VRAM + `9741 MiB` Pinned RAM (22/30L) + `443 MiB` Q8 KV (4K) | **`15.23 tok/s`** | **`25.95 tok/s`** |
+| `Gemma-4-26B-A4B-It` *(UD-Q4_K_S + LRU + Q8 KV)* | `gemma4` MoE 128E/top-8 (`Q4_K`+`Q5_0`+`Q8_0`, **`85.8%` hit**) | 4.0B / 26B | `5968 + 2928 MiB` VRAM + `9741 MiB` Pinned RAM (22/30L) + `443 MiB` Q8 KV (4K) | `15.23 tok/s` | `25.95 tok/s` |
+| **`Gemma-4-26B-A4B-It` (UD-Q2_K_XL, 100% VRAM + Graph)** | `gemma4` MoE 128E/top-8 (`IQ2_XS`+`IQ3_XXS`+`IQ4_NL`+`Q5_K`+`Q6_K`, **SWA Ring + CUDA Graph**) | **4.0B / 26B** | **`10043 MiB` VRAM + `0 MiB` RAM (0/30L offloaded!) + `261 MiB` Q8 KV (16K)** | **`25.98 tok/s`** | **`60.38 tok/s` (2.33×)** |
 
 - **Zero-sync GPU MoE execution:** Router softmax + top-K runs on-GPU (`32.6 us`), followed by 2D-grid indirect-indexed expert GEMV (`grid = (row_blocks, top_k)`) over 3D-packed `*_exps` GGUF tensors — **zero CPU-GPU syncs per layer**, ready for CUDA Graph capture.
 - **Broad MoE compatibility:** Supports 3D packed `ffn_{gate,up,down}_exps`, optional shared experts (`*_shexp` + sigmoid gate), optional QK-Norm (auto-detecting full-dim `OLMoE` vs per-head `Qwen3`/`Qwen3-MoE`), and both `NeoX` and `Norm` RoPE layouts.
@@ -115,3 +119,4 @@ python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 - [x] **Phase 4 (INT8 KV Cache Quantization `--kv-q8`):** Per-head symmetric INT8 KV cache cutting KV VRAM by **~49.2%** (2× longer context) while composing with CUDA Graph — **`197.01 tok/s`** (`Qwen2.5-1.5B`, `28.4 MiB` KV) and **`275.06 tok/s`** (`OLMoE-6.9B`, `130.0 MiB` KV)
 - [x] **Phase 5 (Lossless Speculative Decoding):** Batched single-weight-read multi-token verification (`forward_verify_batch` + CUDA Graph capture) supporting both Draft-Model (`--draft-model`) and Zero-VRAM N-gram (`--spec-ngram`) speculation — verified **100% bit-exact** against greedy decode with **`91.4%` (201/220) acceptance rate** on `Qwen2.5-Coder 0.5B → 1.5B` (`K=4`)
 - [x] **Phase 6 (Gemma 4 Frontier MoE Architecture):** Full native support for **`Gemma-4-26B-A4B-It`** (`Q5_0` `__dp4a`, dual `head_dim 256/512`, `K=V` shared global attention + weightless V-RMSNorm, `Sliding Window 1024`, `GeGLU`, `Proportional RoPE`, 4-norm parallel Dense+MoE, fused `ffn_gate_up_exps` + GPU LRU Cache) — **`25.95 tok/s`** (`85.8%` cold-start LRU hit rate) inside RTX 3060 12 GB!
+- [x] **Phase 7 (`IQ2_XS` / `IQ3_XXS` / `IQ4_NL` Mixed 2–3 Bit + SWA Ring Buffer + Gemma 4 CUDA Graph):** Sub-block parallel `__dp4a` IQ kernels with `__ldg` L1-cached LUTs (`4.22×` faster than `__constant__`), fixed-size SWA Ring Buffer (`100.8 MiB` constant across all 25 SWA layers even at 32K–64K context), `Q5_K` embedding lookup, and full-layer Gemma 4 CUDA Graph capture — runs **`Gemma-4-26B-A4B-It-UD-Q2_K_XL` (`9.82 GiB`) 100% inside RTX 3060 12 GB VRAM (0% PCIe offload)** at **`60.38 tok/s`** (`2.33×` over `UD-Q4_K_S`) with **16K–32K context**!

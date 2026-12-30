@@ -71,6 +71,28 @@ struct block_q6_K {
 };
 static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be exactly 210 bytes");
 
+// Exact GGUF block_iq4_nl layout: 18 bytes for 32 weights (2-byte aligned, non-linear 4-bit).
+struct block_iq4_nl {
+    half d;
+    uint8_t qs[QK4_0 / 2];
+};
+static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl must be exactly 18 bytes");
+
+// Exact GGUF block_iq2_xs layout: 74 bytes for 256 weights (2-byte aligned, 2.31 bpw).
+struct block_iq2_xs {
+    half d;
+    uint16_t qs[QK_K / 8];      // 32 x uint16 (9-bit grid idx + 7-bit sign idx)
+    uint8_t scales[QK_K / 32];  // 8 x uint8 (two 4-bit scales per 32-weight group)
+};
+static_assert(sizeof(block_iq2_xs) == 74, "block_iq2_xs must be exactly 74 bytes");
+
+// Exact GGUF block_iq3_xxs layout: 98 bytes for 256 weights (2-byte aligned, 3.06 bpw).
+struct block_iq3_xxs {
+    half d;
+    uint8_t qs[3 * QK_K / 8];   // 64 grid indices + 32 bytes (8 x uint32 scales+signs)
+};
+static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs must be exactly 98 bytes");
+
 // Exact Q8_1 activation block layout: 36 bytes for 32 activations (4-byte aligned).
 // ds.x = scale (d), ds.y = d * sum(qs) for O(1) Q4_0 zero-point (-8) correction.
 struct block_q8_1 {
@@ -120,9 +142,24 @@ void launch_gemv_q5_0_q8_1_dp4a(const block_q5_0* W, const block_q8_1* x_q8,
                                 float* y, int M, int K,
                                 cudaStream_t stream = nullptr);
 
+void launch_gemv_iq4_nl_q8_1_dp4a(const block_iq4_nl* W, const block_q8_1* x_q8,
+                                  float* y, int M, int K,
+                                  cudaStream_t stream = nullptr);
+
+void launch_gemv_iq2_xs_q8_1_dp4a(const block_iq2_xs* W, const block_q8_1* x_q8,
+                                  float* y, int M, int K,
+                                  cudaStream_t stream = nullptr);
+
+void launch_gemv_iq3_xxs_q8_1_dp4a(const block_iq3_xxs* W, const block_q8_1* x_q8,
+                                   float* y, int M, int K,
+                                   cudaStream_t stream = nullptr);
+
 void gemv_q4_k_cpu_ref(const block_q4_K* W, const float* x, float* y, int M, int K);
 void gemv_q5_k_cpu_ref(const block_q5_K* W, const float* x, float* y, int M, int K);
 void gemv_q5_0_cpu_ref(const block_q5_0* W, const float* x, float* y, int M, int K);
+void gemv_iq4_nl_cpu_ref(const block_iq4_nl* W, const float* x, float* y, int M, int K);
+void gemv_iq2_xs_cpu_ref(const block_iq2_xs* W, const float* x, float* y, int M, int K);
+void gemv_iq3_xxs_cpu_ref(const block_iq3_xxs* W, const float* x, float* y, int M, int K);
 
 void launch_gemv_q6_k_warp_f32(const block_q6_K* W, const float* x, float* y,
                                int M, int K, cudaStream_t stream = nullptr);

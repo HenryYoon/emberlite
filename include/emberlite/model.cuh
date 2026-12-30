@@ -87,6 +87,7 @@ struct LayerWeights {
     bool is_swa = false;
     int n_kv_heads = 0;
     int head_dim = 0;
+    int kv_capacity = 0;  // ring buffer capacity: min(max_seq_len, sliding_window) for SWA layers
     float rope_freq_base = 10000.0f;
     DeviceTensor post_attn_norm;      // post_attention_norm.weight
     DeviceTensor post_ffw_norm;       // post_ffw_norm.weight

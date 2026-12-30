@@ -1,5 +1,6 @@
 #include "emberlite/q4_0.cuh"
 #include "emberlite/cuda_check.cuh"
+#include "emberlite/iq_tables.cuh"
 
 #include <cmath>
 #include <cstring>
@@ -897,6 +898,322 @@ void launch_gemv_q6_k_warp_f32(const block_q6_K* W, const float* x, float* y,
         <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x, y, M, nb);
 }
 
+// =============================================================================
+// Kernel 6b: IQ4_NL, IQ2_XS, IQ3_XXS x Q8_1 __dp4a GEMV (2-byte aligned)
+// =============================================================================
+
+void gemv_iq4_nl_cpu_ref(const block_iq4_nl* W, const float* x, float* y, int M, int K) {
+    const int nb = K / QK4_0;
+    for (int row = 0; row < M; ++row) {
+        const block_iq4_nl* row_ptr = W + static_cast<size_t>(row) * nb;
+        double sum = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const double d = static_cast<double>(__half2float(row_ptr[b].d));
+            const float* xb = x + b * QK4_0;
+            for (int j = 0; j < QK4_0 / 2; ++j) {
+                const uint8_t q = row_ptr[b].qs[j];
+                sum += d * static_cast<double>(h_kvalues_iq4nl[q & 0x0F]) * static_cast<double>(xb[j]);
+                sum += d * static_cast<double>(h_kvalues_iq4nl[q >> 4]) * static_cast<double>(xb[j + 16]);
+            }
+        }
+        y[row] = static_cast<float>(sum);
+    }
+}
+
+void gemv_iq2_xs_cpu_ref(const block_iq2_xs* W, const float* x, float* y, int M, int K) {
+    const int nb = K / QK_K;
+    for (int row = 0; row < M; ++row) {
+        const block_iq2_xs* row_ptr = W + static_cast<size_t>(row) * nb;
+        double sum = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const block_iq2_xs& blk = row_ptr[b];
+            const double d = static_cast<double>(__half2float(blk.d));
+            const float* xb = x + b * QK_K;
+            for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+                const double db0 = d * (0.5 + static_cast<double>(blk.scales[ib32] & 0x0F)) * 0.25;
+                const double db1 = d * (0.5 + static_cast<double>(blk.scales[ib32] >> 4)) * 0.25;
+                for (int l = 0; l < 4; ++l) {
+                    const uint16_t q16 = blk.qs[4 * ib32 + l];
+                    const uint64_t g64 = h_iq2xs_grid[q16 & 511];
+                    const uint8_t signs = h_ksigns_iq2xs[q16 >> 9];
+                    const double dl = (l < 2) ? db0 : db1;
+                    for (int j = 0; j < 8; ++j) {
+                        const double g = static_cast<double>((g64 >> (8 * j)) & 0xFFu);
+                        const double w = dl * g * ((signs & (1u << j)) ? -1.0 : 1.0);
+                        sum += w * static_cast<double>(xb[ib32 * 32 + l * 8 + j]);
+                    }
+                }
+            }
+        }
+        y[row] = static_cast<float>(sum);
+    }
+}
+
+void gemv_iq3_xxs_cpu_ref(const block_iq3_xxs* W, const float* x, float* y, int M, int K) {
+    const int nb = K / QK_K;
+    for (int row = 0; row < M; ++row) {
+        const block_iq3_xxs* row_ptr = W + static_cast<size_t>(row) * nb;
+        double sum = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const block_iq3_xxs& blk = row_ptr[b];
+            const double d = static_cast<double>(__half2float(blk.d));
+            const uint8_t* scales_and_signs = blk.qs + QK_K / 4;
+            const float* xb = x + b * QK_K;
+            for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+                uint32_t aux32 = 0;
+                std::memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
+                const double db = d * (0.5 + static_cast<double>(aux32 >> 28)) * 0.5;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t signs = h_ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+                    const uint32_t g1 = h_iq3xxs_grid[blk.qs[8 * ib32 + 2 * l]];
+                    const uint32_t g2 = h_iq3xxs_grid[blk.qs[8 * ib32 + 2 * l + 1]];
+                    for (int j = 0; j < 4; ++j) {
+                        const double v1 = static_cast<double>((g1 >> (8 * j)) & 0xFFu);
+                        const double v2 = static_cast<double>((g2 >> (8 * j)) & 0xFFu);
+                        sum += db * v1 * ((signs & (1u << j)) ? -1.0 : 1.0) *
+                               static_cast<double>(xb[ib32 * 32 + l * 8 + j]);
+                        sum += db * v2 * ((signs & (1u << (j + 4))) ? -1.0 : 1.0) *
+                               static_cast<double>(xb[ib32 * 32 + l * 8 + j + 4]);
+                    }
+                }
+            }
+        }
+        y[row] = static_cast<float>(sum);
+    }
+}
+
+__device__ __forceinline__ int pack_s8x4(int8_t a, int8_t b, int8_t c, int8_t d) {
+    const uint32_t r = static_cast<uint32_t>(static_cast<uint8_t>(a))
+                     | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8)
+                     | (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16)
+                     | (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+    return static_cast<int>(r);
+}
+
+__device__ __forceinline__ int apply_4signs_s8x4(uint32_t g32, uint8_t signs4) {
+    int8_t b0 = static_cast<int8_t>(g32 & 0xFFu);
+    int8_t b1 = static_cast<int8_t>((g32 >> 8) & 0xFFu);
+    int8_t b2 = static_cast<int8_t>((g32 >> 16) & 0xFFu);
+    int8_t b3 = static_cast<int8_t>((g32 >> 24) & 0xFFu);
+    if (signs4 & 1u) b0 = -b0;
+    if (signs4 & 2u) b1 = -b1;
+    if (signs4 & 4u) b2 = -b2;
+    if (signs4 & 8u) b3 = -b3;
+    return pack_s8x4(b0, b1, b2, b3);
+}
+
+__device__ __forceinline__ float dot_iq4_nl_block_q8_1(const block_iq4_nl* __restrict__ wb,
+                                                       const block_q8_1& xb) {
+    const float d_w = __half2float(wb->d);
+    const float d_x = __half2float(xb.ds.x);
+    const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+    int dot = 0;
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t q4 = load_u32_unaligned2(wb->qs + i * 4);
+        const int wl = pack_s8x4(
+            __ldg(&d_kvalues_iq4nl[q4 & 0x0Fu]),
+            __ldg(&d_kvalues_iq4nl[(q4 >> 8) & 0x0Fu]),
+            __ldg(&d_kvalues_iq4nl[(q4 >> 16) & 0x0Fu]),
+            __ldg(&d_kvalues_iq4nl[(q4 >> 24) & 0x0Fu]));
+        const int wh = pack_s8x4(
+            __ldg(&d_kvalues_iq4nl[(q4 >> 4) & 0x0Fu]),
+            __ldg(&d_kvalues_iq4nl[(q4 >> 12) & 0x0Fu]),
+            __ldg(&d_kvalues_iq4nl[(q4 >> 20) & 0x0Fu]),
+            __ldg(&d_kvalues_iq4nl[(q4 >> 28) & 0x0Fu]));
+        dot = __dp4a(wl, xq[i], dot);
+        dot = __dp4a(wh, xq[i + 4], dot);
+    }
+    return d_w * d_x * static_cast<float>(dot);
+}
+
+__device__ __forceinline__ float dot_iq2_xs_sub32_q8_1(const block_iq2_xs* __restrict__ blk,
+                                                       int ib32,
+                                                       const block_q8_1& xb) {
+    const float d = __half2float(blk->d);
+    const uint8_t sc = blk->scales[ib32];
+    const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+    const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    const float d_x = __half2float(xb.ds.x);
+    const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+
+    int dot0 = 0;
+    int dot1 = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint16_t q16 = blk->qs[4 * ib32 + l];
+        const uint64_t g64 = __ldg(&d_iq2xs_grid[q16 & 511u]);
+        const uint8_t signs = __ldg(&d_ksigns_iq2xs[q16 >> 9]);
+        const int w0 = apply_4signs_s8x4(static_cast<uint32_t>(g64), signs & 0x0Fu);
+        const int w1 = apply_4signs_s8x4(static_cast<uint32_t>(g64 >> 32), signs >> 4);
+        if (l < 2) {
+            dot0 = __dp4a(w0, xq[2 * l], dot0);
+            dot0 = __dp4a(w1, xq[2 * l + 1], dot0);
+        } else {
+            dot1 = __dp4a(w0, xq[2 * l], dot1);
+            dot1 = __dp4a(w1, xq[2 * l + 1], dot1);
+        }
+    }
+    return fmaf(db0 * d_x, static_cast<float>(dot0), db1 * d_x * static_cast<float>(dot1));
+}
+
+__device__ __forceinline__ float dot_iq3_xxs_sub32_q8_1(const block_iq3_xxs* __restrict__ blk,
+                                                        int ib32,
+                                                        const block_q8_1& xb) {
+    const float d = __half2float(blk->d);
+    const uint8_t* scales_and_signs = blk->qs + QK_K / 4;
+    const uint32_t aux32 = load_u32_unaligned2(scales_and_signs + 4 * ib32);
+    const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+    const float d_x = __half2float(xb.ds.x);
+    const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+
+    int dot = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t signs = __ldg(&d_ksigns_iq2xs[(aux32 >> (7 * l)) & 127u]);
+        const uint32_t g1 = __ldg(&d_iq3xxs_grid[blk->qs[8 * ib32 + 2 * l]]);
+        const uint32_t g2 = __ldg(&d_iq3xxs_grid[blk->qs[8 * ib32 + 2 * l + 1]]);
+        const int w1 = apply_4signs_s8x4(g1, signs & 0x0Fu);
+        const int w2 = apply_4signs_s8x4(g2, signs >> 4);
+        dot = __dp4a(w1, xq[2 * l], dot);
+        dot = __dp4a(w2, xq[2 * l + 1], dot);
+    }
+    return db * d_x * static_cast<float>(dot);
+}
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void gemv_iq4_nl_q8_1_dp4a_kernel(const block_iq4_nl* __restrict__ W,
+                                             const block_q8_1* __restrict__ x_q8,
+                                             float* __restrict__ y,
+                                             int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const block_q8_1 xb = x_q8[b];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_iq4_nl_block_q8_1(W + static_cast<size_t>(row) * nb + b, xb);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void gemv_iq2_xs_q8_1_dp4a_kernel(const block_iq2_xs* __restrict__ W,
+                                             const block_q8_1* __restrict__ x_q8,
+                                             float* __restrict__ y,
+                                             int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    const int total_sub = nb * 8;
+    for (int s = lane; s < total_sub; s += 32) {
+        const int b = s >> 3;
+        const int ib32 = s & 7;
+        const block_q8_1 xb = x_q8[s];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_iq2_xs_sub32_q8_1(W + static_cast<size_t>(row) * nb + b, ib32, xb);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void gemv_iq3_xxs_q8_1_dp4a_kernel(const block_iq3_xxs* __restrict__ W,
+                                              const block_q8_1* __restrict__ x_q8,
+                                              float* __restrict__ y,
+                                              int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    const int total_sub = nb * 8;
+    for (int s = lane; s < total_sub; s += 32) {
+        const int b = s >> 3;
+        const int ib32 = s & 7;
+        const block_q8_1 xb = x_q8[s];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_iq3_xxs_sub32_q8_1(W + static_cast<size_t>(row) * nb + b, ib32, xb);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+void launch_gemv_iq4_nl_q8_1_dp4a(const block_iq4_nl* W, const block_q8_1* x_q8,
+                                  float* y, int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerWarp = 2;
+    const int nb = K / QK4_0;
+    const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+    const int blocks = (M + rows_per_block - 1) / rows_per_block;
+    gemv_iq4_nl_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
+}
+
+void launch_gemv_iq2_xs_q8_1_dp4a(const block_iq2_xs* W, const block_q8_1* x_q8,
+                                  float* y, int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerWarp = 2;
+    const int nb = K / QK_K;
+    const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+    const int blocks = (M + rows_per_block - 1) / rows_per_block;
+    gemv_iq2_xs_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
+}
+
+void launch_gemv_iq3_xxs_q8_1_dp4a(const block_iq3_xxs* W, const block_q8_1* x_q8,
+                                   float* y, int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerWarp = 2;
+    const int nb = K / QK_K;
+    const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+    const int blocks = (M + rows_per_block - 1) / rows_per_block;
+    gemv_iq3_xxs_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
+}
+
 bool launch_gemv_dispatch(const void* W, uint32_t ggml_type,
                           const float* x, block_q8_1* x_q8_scratch,
                           float* y, int M, int K, cudaStream_t stream) {
@@ -933,6 +1250,18 @@ bool launch_gemv_dispatch(const void* W, uint32_t ggml_type,
             return true;
         case 14:  // Q6_K
             launch_gemv_q6_k_warp_f32(static_cast<const block_q6_K*>(W), x, y, M, K, stream);
+            return true;
+        case 17:  // IQ2_XS
+            launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
+            launch_gemv_iq2_xs_q8_1_dp4a(static_cast<const block_iq2_xs*>(W), x_q8_scratch, y, M, K, stream);
+            return true;
+        case 18:  // IQ3_XXS
+            launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
+            launch_gemv_iq3_xxs_q8_1_dp4a(static_cast<const block_iq3_xxs*>(W), x_q8_scratch, y, M, K, stream);
+            return true;
+        case 20:  // IQ4_NL
+            launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
+            launch_gemv_iq4_nl_q8_1_dp4a(static_cast<const block_iq4_nl*>(W), x_q8_scratch, y, M, K, stream);
             return true;
         default:
             return false;
@@ -1358,6 +1687,135 @@ __global__ void moe_gemv_q5_0_q8_1_dp4a_kernel(const uint8_t* __restrict__ W_bas
     }
 }
 
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void moe_gemv_iq4_nl_q8_1_dp4a_kernel(const uint8_t* __restrict__ W_base,
+                                                 size_t expert_stride_bytes,
+                                                 const int* __restrict__ expert_ids,
+                                                 const block_q8_1* __restrict__ x_q8_base,
+                                                 int x_q8_stride,
+                                                 float* __restrict__ y_base,
+                                                 int M, int nb) {
+    const int slot = blockIdx.y;
+    const int expert_id = expert_ids[slot];
+    const block_iq4_nl* W = reinterpret_cast<const block_iq4_nl*>(
+        W_base + static_cast<size_t>(expert_id) * expert_stride_bytes);
+    const block_q8_1* x_q8 = x_q8_base + static_cast<size_t>(slot) * x_q8_stride;
+    float* y = y_base + static_cast<size_t>(slot) * M;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const block_q8_1 xb = x_q8[b];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_iq4_nl_block_q8_1(W + static_cast<size_t>(row) * nb + b, xb);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void moe_gemv_iq2_xs_q8_1_dp4a_kernel(const uint8_t* __restrict__ W_base,
+                                                 size_t expert_stride_bytes,
+                                                 const int* __restrict__ expert_ids,
+                                                 const block_q8_1* __restrict__ x_q8_base,
+                                                 int x_q8_stride,
+                                                 float* __restrict__ y_base,
+                                                 int M, int nb) {
+    const int slot = blockIdx.y;
+    const int expert_id = expert_ids[slot];
+    const block_iq2_xs* W = reinterpret_cast<const block_iq2_xs*>(
+        W_base + static_cast<size_t>(expert_id) * expert_stride_bytes);
+    const block_q8_1* x_q8 = x_q8_base + static_cast<size_t>(slot) * x_q8_stride;
+    float* y = y_base + static_cast<size_t>(slot) * M;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    const int total_sub = nb * 8;
+    for (int s = lane; s < total_sub; s += 32) {
+        const int b = s >> 3;
+        const int ib32 = s & 7;
+        const block_q8_1 xb = x_q8[s];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_iq2_xs_sub32_q8_1(W + static_cast<size_t>(row) * nb + b, ib32, xb);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void moe_gemv_iq3_xxs_q8_1_dp4a_kernel(const uint8_t* __restrict__ W_base,
+                                                  size_t expert_stride_bytes,
+                                                  const int* __restrict__ expert_ids,
+                                                  const block_q8_1* __restrict__ x_q8_base,
+                                                  int x_q8_stride,
+                                                  float* __restrict__ y_base,
+                                                  int M, int nb) {
+    const int slot = blockIdx.y;
+    const int expert_id = expert_ids[slot];
+    const block_iq3_xxs* W = reinterpret_cast<const block_iq3_xxs*>(
+        W_base + static_cast<size_t>(expert_id) * expert_stride_bytes);
+    const block_q8_1* x_q8 = x_q8_base + static_cast<size_t>(slot) * x_q8_stride;
+    float* y = y_base + static_cast<size_t>(slot) * M;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    const int total_sub = nb * 8;
+    for (int s = lane; s < total_sub; s += 32) {
+        const int b = s >> 3;
+        const int ib32 = s & 7;
+        const block_q8_1 xb = x_q8[s];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_iq3_xxs_sub32_q8_1(W + static_cast<size_t>(row) * nb + b, ib32, xb);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
 bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
                               size_t expert_stride_bytes,
                               const int* d_expert_ids, int top_k,
@@ -1467,6 +1925,45 @@ bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
             dim3 grid(blocks_x, top_k);
             moe_gemv_q6_k_warp_f32_kernel<kWarpsPerBlock><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
                 W_base, expert_stride_bytes, d_expert_ids, x, x_stride, y, M, K / QK_K);
+            return true;
+        }
+        case 17: {  // IQ2_XS
+            const int quant_len = (x_stride == 0) ? K : (top_k * K);
+            const int x_q8_stride = (x_stride == 0) ? 0 : (K / QK8_1);
+            launch_quantize_x_q8_1(x, x_q8_scratch, quant_len, stream);
+            const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+            const int blocks_x = (M + rows_per_block - 1) / rows_per_block;
+            dim3 grid(blocks_x, top_k);
+            moe_gemv_iq2_xs_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+                <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                    W_base, expert_stride_bytes, d_expert_ids, x_q8_scratch, x_q8_stride,
+                    y, M, K / QK_K);
+            return true;
+        }
+        case 18: {  // IQ3_XXS
+            const int quant_len = (x_stride == 0) ? K : (top_k * K);
+            const int x_q8_stride = (x_stride == 0) ? 0 : (K / QK8_1);
+            launch_quantize_x_q8_1(x, x_q8_scratch, quant_len, stream);
+            const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+            const int blocks_x = (M + rows_per_block - 1) / rows_per_block;
+            dim3 grid(blocks_x, top_k);
+            moe_gemv_iq3_xxs_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+                <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                    W_base, expert_stride_bytes, d_expert_ids, x_q8_scratch, x_q8_stride,
+                    y, M, K / QK_K);
+            return true;
+        }
+        case 20: {  // IQ4_NL
+            const int quant_len = (x_stride == 0) ? K : (top_k * K);
+            const int x_q8_stride = (x_stride == 0) ? 0 : (K / QK8_1);
+            launch_quantize_x_q8_1(x, x_q8_scratch, quant_len, stream);
+            const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+            const int blocks_x = (M + rows_per_block - 1) / rows_per_block;
+            dim3 grid(blocks_x, top_k);
+            moe_gemv_iq4_nl_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+                <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                    W_base, expert_stride_bytes, d_expert_ids, x_q8_scratch, x_q8_stride,
+                    y, M, K / QK4_0);
             return true;
         }
         default:
