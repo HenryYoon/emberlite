@@ -415,6 +415,36 @@ __global__ void embed_q8_0_kernel(const block_q8_0* __restrict__ w, int token_id
     out[b * 32 + j] = static_cast<float>(blk->qs[j]) * d;
 }
 
+__global__ void embed_q4_k_kernel(const block_q4_K* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
+    const int b = blockIdx.x;
+    const int l = threadIdx.x;  // 0..31
+    if (b >= nb || l >= 32) return;
+    const block_q4_K* blk = w + static_cast<size_t>(token_id) * nb + b;
+    const float2 dm = __half22float2(blk->dm);
+    const float d = dm.x;
+    const float dmin = dm.y;
+    float* ob = out + b * QK_K;
+    for (int c = 0; c < 4; ++c) {
+        uint8_t sc0, m0, sc1, m1;
+        const int j0 = 2 * c;
+        const int j1 = 2 * c + 1;
+        if (j0 < 4) {
+            sc0 = blk->scales[j0] & 63;
+            m0 = blk->scales[j0 + 4] & 63;
+            sc1 = blk->scales[j1] & 63;
+            m1 = blk->scales[j1 + 4] & 63;
+        } else {
+            sc0 = (blk->scales[j0 + 4] & 0xF) | ((blk->scales[j0 - 4] >> 6) << 4);
+            m0 = (blk->scales[j0 + 4] >> 4) | ((blk->scales[j0] >> 6) << 4);
+            sc1 = (blk->scales[j1 + 4] & 0xF) | ((blk->scales[j1 - 4] >> 6) << 4);
+            m1 = (blk->scales[j1 + 4] >> 4) | ((blk->scales[j1] >> 6) << 4);
+        }
+        const uint8_t q = blk->qs[c * 32 + l];
+        ob[c * 64 + l] = d * sc0 * static_cast<float>(q & 0x0F) - dmin * m0;
+        ob[c * 64 + l + 32] = d * sc1 * static_cast<float>(q >> 4) - dmin * m1;
+    }
+}
+
 __global__ void embed_q6_k_kernel(const block_q6_K* __restrict__ w, int token_id, int nb, float* __restrict__ out) {
     const int b = blockIdx.x;
     const int l = threadIdx.x;  // 0..31
@@ -463,6 +493,10 @@ bool launch_embed_lookup(const void* embd_dev, uint32_t ggml_type,
         case 8:
             embed_q8_0_kernel<<<hidden_dim / QK8_0, 32, 0, stream>>>(
                 static_cast<const block_q8_0*>(embd_dev), token_id, hidden_dim / QK8_0, out);
+            return true;
+        case 12:
+            embed_q4_k_kernel<<<hidden_dim / QK_K, 32, 0, stream>>>(
+                static_cast<const block_q4_K*>(embd_dev), token_id, hidden_dim / QK_K, out);
             return true;
         case 14:
             embed_q6_k_kernel<<<hidden_dim / QK_K, 32, 0, stream>>>(

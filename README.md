@@ -46,7 +46,8 @@ Measured with `emberlite_bench` (`28 SMs`, `2.2 MiB L2`, theoretical peak **`360
 | `RoPE NeoX (40Q/8KV, d=128, pos=4096, FP64 phase)` | 18.3 | `0.000000` | `1.0000000` | PASS |
 | `SwiGLU Fused (n=13824)` | 11.0 | `0.000000` | `1.0000000` | PASS |
 | `GQA Decode FP16 KV (seq=1024, online softmax)` | 272.3 | `0.000000` | `1.0000000` | PASS |
-| `MoE Router Softmax + Top-K (64E / top-8)` | 32.6 | `0.000000` | `ids=EXACT` | PASS |
+| `MoE Router Softmax + Top-K (64E / top-8)` | 12.6 | `0.000000` | `ids=EXACT` | PASS |
+| `Q4_K × Q8_1 __dp4a GEMV (4096×4096)` | 56.8 (`166.8 GB/s`) | — | `0.999993` | PASS |
 
 *(Baseline single-block-per-head GQA hits `15.8 GB/s` at `seq=8192` — establishing the exact baseline to beat with split-K FlashDecoding in Phase 3.)*
 
@@ -101,7 +102,8 @@ python scripts/run_chat.py --serve --host 127.0.0.1 --port 19125
 - [x] **Phase 1a (Buffered GGUF + Core Ops):** 4 MiB buffered GGUF parser (`643×` speedup) + verified `RMSNorm`, FP64-phase `RoPE NeoX`, `SwiGLU`, and online-softmax `GQA Decode` (`max_err=0.000000`)
 - [x] **Phase 1b (End-to-End Dense Inference):** `TransformerModel` GGUF loader (`Q4_0`/`Q4_1`/`Q8_0`/`Q6_K`/`F16`/`F32` dispatch, optional QKV biases, tied/untied LM head) + `emberlite_run` + OpenAI HTTP bridge — **`81.66 tok/s`** eager decode on `Qwen2.5-Coder-1.5B Q4_0`
 - [x] **Phase 1c (Zero-Sync MoE + Pinned-RAM Expert Offload):** GPU top-K router, 2D-grid indirect-indexed 3D-packed `*_exps` `__dp4a` GEMV, QK-Norm, optional shared experts, and automatic `--vram-budget-mb` Pinned-RAM expert DMA staging — **`127.68 tok/s`** (full VRAM) / **`21.16 tok/s`** (50% offload) / **`11.85 tok/s`** (100% expert offload, only `288 MiB` weight VRAM, 100% bit-exact) on `OLMoE-1B-7B`
-- [ ] **Phase 2:** Fused `Q4_K` / `Q6_K` `__dp4a` GEMV + wide INT8 prefill GEMM
+- [x] **Phase 2a (`Q4_K` `__dp4a` Support):** Fused `Q4_K × Q8_1 __dp4a` Dense GEMV, 2D-Grid MoE Expert GEMV, and Embedding Lookup (`cos=0.999993`, `56.8 us` @ `4096×4096`) — ready for `Q4_K_S`/`Q4_K_M` 14B–30B GGUF models
+- [ ] **Phase 2b:** Sub-block parallel `Q4_K`/`Q6_K` `__dp4a` tuning (targeting 85%+ peak BW) + wide INT8 prefill GEMM
 - [ ] **Phase 3:** Full-layer decode **CUDA Graph** capture + FlashDecoding
 - [ ] **Phase 4:** Elastic KV cache (`cuMemMap` 2 MiB granules) + Q4 KV quantization + Pinned RAM embeddings
 - [ ] **Phase 5:** Speculative decoding (multi-token lossless graph verification) + native C++ HTTP server
