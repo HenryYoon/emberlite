@@ -306,6 +306,19 @@ bool read_or_skip_value(BufferedReader& r, uint32_t type, bool record,
             }
             size_t ssz = 0;
             if (scalar_size(elem_type, ssz)) {
+                if (record && count <= 128) {
+                    std::string csv;
+                    for (uint64_t i = 0; i < count; ++i) {
+                        std::string item;
+                        if (!read_or_skip_value(r, elem_type, true, item, nullptr, err)) {
+                            return false;
+                        }
+                        if (i > 0) csv.push_back(',');
+                        csv += item;
+                    }
+                    summary_out = csv;
+                    return true;
+                }
                 if (!r.skip_bytes(count * ssz)) {
                     err = "seek failed while skipping scalar array";
                     return false;

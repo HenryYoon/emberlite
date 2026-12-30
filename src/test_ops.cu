@@ -333,6 +333,51 @@ int main() {
         CUDA_CHECK(cudaFree(dy));
     }
 
+    // 8. Q5_0 x Q8_1 __dp4a GEMV (Gemma 4 ffn_down_exps, 2-byte aligned)
+    {
+        constexpr int M = 2816, K = 704;
+        const int nb = K / QK4_0;
+        std::vector<block_q5_0> hw(static_cast<size_t>(M) * nb);
+        std::vector<float> hx(K), href(M), hgot(M);
+        std::uniform_int_distribution<int> u8dist(0, 255);
+        for (float& v : hx) v = dist(rng);
+        for (auto& blk : hw) {
+            blk.d = __float2half(0.05f + 0.02f * std::fabs(dist(rng)));
+            for (int i = 0; i < 4; ++i) blk.qh[i] = static_cast<uint8_t>(u8dist(rng));
+            for (int i = 0; i < QK4_0 / 2; ++i) blk.qs[i] = static_cast<uint8_t>(u8dist(rng));
+        }
+        gemv_q5_0_cpu_ref(hw.data(), hx.data(), href.data(), M, K);
+
+        block_q5_0* dw = nullptr;
+        block_q8_1* dxq8 = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        CUDA_CHECK(cudaMalloc(&dw, hw.size() * sizeof(block_q5_0)));
+        CUDA_CHECK(cudaMalloc(&dx, K * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dxq8, (K / QK8_1) * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&dy, M * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(block_q5_0), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+
+        const float us = bench_us([&]() {
+            launch_quantize_x_q8_1(dx, dxq8, K, stream);
+            launch_gemv_q5_0_q8_1_dp4a(dw, dxq8, dy, M, K, stream);
+        }, stream);
+        CUDA_CHECK(cudaMemcpy(hgot.data(), dy, M * sizeof(float), cudaMemcpyDeviceToHost));
+
+        Metrics m = compare(href, hgot);
+        const double bytes = static_cast<double>(hw.size() * sizeof(block_q5_0) + K * sizeof(float) + M * sizeof(float));
+        const double bw = (bytes / (us * 1.0e-6)) / 1.0e9;
+        const bool ok = (m.cosine_sim > 0.9999);
+        all_ok &= ok;
+        std::printf("[OP] %-28s time=%6.1f us | BW=%6.1f GB/s (%.1f%%) | cos=%.6f | %s\n",
+                    "Q5_0 __dp4a (2816x704)", us, bw, 100.0 * bw / gpu.peak_bw_gbps,
+                    m.cosine_sim, ok ? "PASS" : "FAIL");
+        CUDA_CHECK(cudaFree(dw));
+        CUDA_CHECK(cudaFree(dx));
+        CUDA_CHECK(cudaFree(dxq8));
+        CUDA_CHECK(cudaFree(dy));
+    }
+
     CUDA_CHECK(cudaStreamDestroy(stream));
     return all_ok ? 0 : 1;
 }

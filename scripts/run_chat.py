@@ -33,6 +33,21 @@ def ensure_tokenizer(tok_path: Path) -> Tokenizer:
 
 
 def format_prompt(messages: list[dict], template: str) -> str:
+    if template == "gemma4":
+        parts = ["<bos>"]
+        for m in messages:
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(
+                    c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"
+                )
+            if role == "assistant":
+                role = "model"
+            parts.append(f"<|turn>{role}\n{content}<turn|>\n")
+        parts.append("<|turn>model\n")
+        return "".join(parts)
+
     if template == "olmoe":
         parts = ["<|endoftext|>"]
         for m in messages:
@@ -260,7 +275,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=19125)
     ap.add_argument("--model-id", default="emberlite-qwen2.5-coder-1.5b-q4_0")
-    ap.add_argument("--chat-template", default="chatml", choices=["chatml", "olmoe"])
+    ap.add_argument("--chat-template", default="chatml", choices=["chatml", "olmoe", "gemma4"])
     ap.add_argument("--eos", default="151645,151643")
     ap.add_argument("--vram-budget-mb", type=int, default=0)
     ap.add_argument("--lru-cache-mb", type=int, default=3072)

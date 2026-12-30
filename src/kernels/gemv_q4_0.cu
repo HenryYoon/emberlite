@@ -368,6 +368,112 @@ void launch_gemv_q4_1_q8_1_dp4a(const block_q4_1* W, const block_q8_1* x_q8,
 }
 
 // =============================================================================
+// Kernel 3c: Fused Q5_0 x Q8_1 Ampere __dp4a GEMV (22B/32 weights, 2B aligned)
+// =============================================================================
+
+void gemv_q5_0_cpu_ref(const block_q5_0* W, const float* x, float* y, int M, int K) {
+    const int nb = K / QK4_0;
+    for (int row = 0; row < M; ++row) {
+        double sum = 0.0;
+        const block_q5_0* rptr = W + static_cast<size_t>(row) * nb;
+        for (int b = 0; b < nb; ++b) {
+            const block_q5_0& blk = rptr[b];
+            const double d = static_cast<double>(__half2float(blk.d));
+            uint32_t qh = static_cast<uint32_t>(blk.qh[0]) |
+                          (static_cast<uint32_t>(blk.qh[1]) << 8) |
+                          (static_cast<uint32_t>(blk.qh[2]) << 16) |
+                          (static_cast<uint32_t>(blk.qh[3]) << 24);
+            const float* xb = x + b * QK4_0;
+            for (int j = 0; j < 16; ++j) {
+                const int xh_0 = ((qh >> j) & 1u) << 4;
+                const int xh_1 = ((qh >> (j + 16)) & 1u) << 4;
+                const int q0 = ((blk.qs[j] & 0x0F) | xh_0) - 16;
+                const int q1 = ((blk.qs[j] >> 4) | xh_1) - 16;
+                sum += d * (q0 * static_cast<double>(xb[j]) + q1 * static_cast<double>(xb[j + 16]));
+            }
+        }
+        y[row] = static_cast<float>(sum);
+    }
+}
+
+__device__ __forceinline__ uint32_t unpack_4bits_to_bit4(uint32_t mask4) {
+    // Converts 4 bits (b0,b1,b2,b3) into 4 bytes where each byte is (bi ? 16 : 0).
+    return ((mask4 & 1u) << 4) |
+           ((mask4 & 2u) << 11) |
+           ((mask4 & 4u) << 18) |
+           ((mask4 & 8u) << 25);
+}
+
+__device__ __forceinline__ float dot_q5_0_block_q8_1(const block_q5_0* __restrict__ wb,
+                                                     const block_q8_1& xb) {
+    const float d_w = __half2float(wb->d);
+    const float2 ds_x = __half22float2(xb.ds);
+    const int32_t* xq = reinterpret_cast<const int32_t*>(xb.qs);
+
+    const uint32_t qh = load_u32_unaligned2(wb->qh);
+    const uint32_t q0 = load_u32_unaligned2(wb->qs + 0);
+    const uint32_t q1 = load_u32_unaligned2(wb->qs + 4);
+    const uint32_t q2 = load_u32_unaligned2(wb->qs + 8);
+    const uint32_t q3 = load_u32_unaligned2(wb->qs + 12);
+
+    int dot = 0;
+    dot = __dp4a(static_cast<int>((q0 & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 0)), xq[0], dot);
+    dot = __dp4a(static_cast<int>((q1 & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 4)), xq[1], dot);
+    dot = __dp4a(static_cast<int>((q2 & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 8)), xq[2], dot);
+    dot = __dp4a(static_cast<int>((q3 & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 12)), xq[3], dot);
+
+    dot = __dp4a(static_cast<int>(((q0 >> 4) & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 16)), xq[4], dot);
+    dot = __dp4a(static_cast<int>(((q1 >> 4) & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 20)), xq[5], dot);
+    dot = __dp4a(static_cast<int>(((q2 >> 4) & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 24)), xq[6], dot);
+    dot = __dp4a(static_cast<int>(((q3 >> 4) & 0x0F0F0F0Fu) | unpack_4bits_to_bit4(qh >> 28)), xq[7], dot);
+
+    return d_w * fmaf(ds_x.x, static_cast<float>(dot), -16.0f * ds_x.y);
+}
+
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void gemv_q5_0_q8_1_dp4a_kernel(const block_q5_0* __restrict__ W,
+                                           const block_q8_1* __restrict__ x_q8,
+                                           float* __restrict__ y,
+                                           int M, int nb) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const block_q8_1 xb = x_q8[b];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_q5_0_block_q8_1(W + static_cast<size_t>(row) * nb + b, xb);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
+void launch_gemv_q5_0_q8_1_dp4a(const block_q5_0* W, const block_q8_1* x_q8,
+                                float* y, int M, int K, cudaStream_t stream) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kRowsPerWarp = 2;
+    const int nb = K / QK4_0;
+    const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+    const int blocks = (M + rows_per_block - 1) / rows_per_block;
+    gemv_q5_0_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+        <<<blocks, kWarpsPerBlock * 32, 0, stream>>>(W, x_q8, y, M, nb);
+}
+
+// =============================================================================
 // Kernel 4: Coalesced FP16 / FP32 Warp-per-row GEMV
 // =============================================================================
 
@@ -809,6 +915,10 @@ bool launch_gemv_dispatch(const void* W, uint32_t ggml_type,
             launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
             launch_gemv_q4_1_q8_1_dp4a(static_cast<const block_q4_1*>(W), x_q8_scratch, y, M, K, stream);
             return true;
+        case 6:  // Q5_0
+            launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
+            launch_gemv_q5_0_q8_1_dp4a(static_cast<const block_q5_0*>(W), x_q8_scratch, y, M, K, stream);
+            return true;
         case 8:  // Q8_0
             launch_quantize_x_q8_1(x, x_q8_scratch, K, stream);
             launch_gemv_q8_0_q8_1_dp4a(static_cast<const block_q8_0*>(W), x_q8_scratch, y, M, K, stream);
@@ -1206,6 +1316,48 @@ __global__ void moe_gemv_q5_k_q8_1_dp4a_kernel(const uint8_t* __restrict__ W_bas
     }
 }
 
+template <int kWarpsPerBlock, int kRowsPerWarp>
+__global__ void moe_gemv_q5_0_q8_1_dp4a_kernel(const uint8_t* __restrict__ W_base,
+                                               size_t expert_stride_bytes,
+                                               const int* __restrict__ expert_ids,
+                                               const block_q8_1* __restrict__ x_q8_base,
+                                               int x_q8_stride,
+                                               float* __restrict__ y_base,
+                                               int M, int nb) {
+    const int slot = blockIdx.y;
+    const int expert_id = expert_ids[slot];
+    const block_q5_0* W = reinterpret_cast<const block_q5_0*>(
+        W_base + static_cast<size_t>(expert_id) * expert_stride_bytes);
+    const block_q8_1* x_q8 = x_q8_base + static_cast<size_t>(slot) * x_q8_stride;
+    float* y = y_base + static_cast<size_t>(slot) * M;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarpsPerBlock + warp_id) * kRowsPerWarp;
+    if (row0 >= M) return;
+
+    float acc[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) acc[r] = 0.0f;
+
+    for (int b = lane; b < nb; b += 32) {
+        const block_q8_1 xb = x_q8[b];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                acc[r] += dot_q5_0_block_q8_1(W + static_cast<size_t>(row) * nb + b, xb);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const float val = warp_reduce_sum(acc[r]);
+        if (lane == 0 && (row0 + r) < M) y[row0 + r] = val;
+    }
+}
+
 bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
                               size_t expert_stride_bytes,
                               const int* d_expert_ids, int top_k,
@@ -1253,6 +1405,19 @@ bool launch_moe_gemv_dispatch(const void* W_exps, uint32_t ggml_type,
             const int blocks_x = (M + rows_per_block - 1) / rows_per_block;
             dim3 grid(blocks_x, top_k);
             moe_gemv_q4_1_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
+                <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+                    W_base, expert_stride_bytes, d_expert_ids, x_q8_scratch, x_q8_stride,
+                    y, M, K / QK4_0);
+            return true;
+        }
+        case 6: {  // Q5_0
+            const int quant_len = (x_stride == 0) ? K : (top_k * K);
+            const int x_q8_stride = (x_stride == 0) ? 0 : (K / QK8_1);
+            launch_quantize_x_q8_1(x, x_q8_scratch, quant_len, stream);
+            const int rows_per_block = kWarpsPerBlock * kRowsPerWarp;
+            const int blocks_x = (M + rows_per_block - 1) / rows_per_block;
+            dim3 grid(blocks_x, top_k);
+            moe_gemv_q5_0_q8_1_dp4a_kernel<kWarpsPerBlock, kRowsPerWarp>
                 <<<grid, kWarpsPerBlock * 32, 0, stream>>>(
                     W_base, expert_stride_bytes, d_expert_ids, x_q8_scratch, x_q8_stride,
                     y, M, K / QK4_0);

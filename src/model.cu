@@ -222,6 +222,7 @@ void TransformerModel::free_all() {
 
     free_tensor(token_embd_);
     free_tensor(output_norm_);
+    free_tensor(rope_freqs_);
     if (!tied_embeddings_) {
         free_tensor(output_weight_);
     } else {
@@ -244,9 +245,17 @@ void TransformerModel::free_all() {
         free_tensor(L.w_up);
         free_tensor(L.w_down);
         free_tensor(L.moe_router);
+        free_tensor(L.moe_router_scale);
         free_tensor(L.moe_gate_exps);
         free_tensor(L.moe_up_exps);
         free_tensor(L.moe_down_exps);
+        free_tensor(L.moe_down_scale);
+        free_tensor(L.post_attn_norm);
+        free_tensor(L.post_ffw_norm);
+        free_tensor(L.post_ffw_norm_1);
+        free_tensor(L.pre_ffw_norm_2);
+        free_tensor(L.post_ffw_norm_2);
+        free_tensor(L.layer_output_scale);
         free_tensor(L.shexp_gate_inp);
         free_tensor(L.shexp_gate);
         free_tensor(L.shexp_up);
@@ -282,6 +291,7 @@ void TransformerModel::free_all() {
     safe_free(d_x_);
     safe_free(d_xb_);
     safe_free(d_xb2_);
+    safe_free(d_xb3_);
     safe_free(d_q_);
     safe_free(d_k_);
     safe_free(d_v_);
@@ -393,7 +403,7 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
 
     // Default top-k weight renormalization by architecture unless explicitly specified in GGUF
     if (!get_meta_bool(gguf.meta_summary, p + "expert_weights_norm", cfg_.moe_norm_topk)) {
-        cfg_.moe_norm_topk = (cfg_.arch == "qwen3moe" || cfg_.arch == "mixtral");
+        cfg_.moe_norm_topk = (cfg_.arch == "qwen3moe" || cfg_.arch == "mixtral" || cfg_.arch == "gemma4");
     }
 
     // Default RoPE layout by architecture: Qwen/OLMoE/NeoX/Gemma/Phi3 use half-split NeoX;
@@ -402,10 +412,51 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
                       cfg_.arch == "qwen3" || cfg_.arch == "qwen3moe" ||
                       cfg_.arch == "olmoe" || cfg_.arch == "olmo2" ||
                       cfg_.arch == "gptneox" || cfg_.arch == "gemma" ||
-                      cfg_.arch == "gemma2" || cfg_.arch == "phi3");
+                      cfg_.arch == "gemma2" || cfg_.arch == "gemma4" || cfg_.arch == "phi3");
 
-    if (!get_meta_int(gguf.meta_summary, p + "attention.head_count_kv", cfg_.n_kv_heads)) {
+    cfg_.is_gemma4 = (cfg_.arch == "gemma4");
+    if (cfg_.is_gemma4) {
+        cfg_.embed_scale = std::sqrt(static_cast<float>(cfg_.hidden_dim));
+        cfg_.attn_scale = 1.0f;  // Gemma 4 uses self.scaling = 1.0
+        cfg_.use_geglu = true;
+        get_meta_int(gguf.meta_summary, p + "attention.sliding_window", cfg_.sliding_window);
+        get_meta_int(gguf.meta_summary, p + "attention.key_length_swa", cfg_.head_dim_swa);
+        get_meta_float(gguf.meta_summary, p + "rope.freq_base_swa", cfg_.rope_freq_base_swa);
+    }
+
+    // Parse optional per-layer arrays (Gemma 4 head_count_kv and sliding_window_pattern)
+    std::vector<int> kv_heads_arr;
+    if (auto it = gguf.meta_summary.find(p + "attention.head_count_kv"); it != gguf.meta_summary.end()) {
+        if (it->second.find(',') != std::string::npos) {
+            size_t start = 0;
+            while (start < it->second.size()) {
+                size_t comma = it->second.find(',', start);
+                std::string tok = (comma == std::string::npos) ? it->second.substr(start)
+                                                               : it->second.substr(start, comma - start);
+                kv_heads_arr.push_back(std::stoi(tok));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            if (!kv_heads_arr.empty()) cfg_.n_kv_heads = kv_heads_arr[0];
+        } else {
+            cfg_.n_kv_heads = std::stoi(it->second);
+        }
+    } else {
         cfg_.n_kv_heads = cfg_.n_heads;
+    }
+
+    std::vector<bool> swa_arr(cfg_.n_layers, false);
+    if (auto it = gguf.meta_summary.find(p + "attention.sliding_window_pattern"); it != gguf.meta_summary.end()) {
+        size_t start = 0;
+        int idx = 0;
+        while (start < it->second.size() && idx < cfg_.n_layers) {
+            size_t comma = it->second.find(',', start);
+            std::string tok = (comma == std::string::npos) ? it->second.substr(start)
+                                                           : it->second.substr(start, comma - start);
+            swa_arr[idx++] = (tok == "true" || tok == "1");
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
     }
     if (!get_meta_int(gguf.meta_summary, p + "attention.key_length", cfg_.head_dim)) {
         cfg_.head_dim = cfg_.hidden_dim / cfg_.n_heads;
@@ -463,7 +514,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     };
 
     if (!load_req("token_embd.weight", token_embd_) ||
-        !load_req("output_norm.weight", output_norm_)) {
+        !load_req("output_norm.weight", output_norm_) ||
+        !load_opt("rope_freqs.weight", rope_freqs_)) {
         fclose(fp);
         free_all();
         return false;
@@ -497,15 +549,28 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
         }
     }
 
-    // Reserve KV cache + staging headroom up front so we know exact VRAM left for MoE experts.
-    const size_t kv_elems_per_layer =
-        static_cast<size_t>(cfg_.max_seq_len) * cfg_.n_kv_heads * cfg_.head_dim;
-    const size_t kv_scale_elems_per_layer =
-        static_cast<size_t>(cfg_.max_seq_len) * cfg_.n_kv_heads;
-    const size_t kv_bytes_per_layer = kv_q8_
-        ? (kv_elems_per_layer * sizeof(int8_t) + kv_scale_elems_per_layer * sizeof(half))
-        : (kv_elems_per_layer * sizeof(half));
-    const size_t planned_kv_bytes = static_cast<size_t>(cfg_.n_layers) * 2 * kv_bytes_per_layer;
+    // Compute per-layer KV cache sizes (supports Gemma 4 dual head_dim / n_kv_heads)
+    std::vector<size_t> layer_kv_elems(cfg_.n_layers, 0);
+    std::vector<size_t> layer_kv_scale_elems(cfg_.n_layers, 0);
+    std::vector<size_t> layer_kv_bytes(cfg_.n_layers, 0);
+    size_t planned_kv_bytes = 0;
+    int max_q_dim = cfg_.n_heads * cfg_.head_dim;
+    int max_kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
+
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        const bool is_swa = swa_arr[l];
+        const int l_nkv = (l < static_cast<int>(kv_heads_arr.size())) ? kv_heads_arr[l] : cfg_.n_kv_heads;
+        const int l_hd = (is_swa && cfg_.head_dim_swa > 0) ? cfg_.head_dim_swa : cfg_.head_dim;
+        max_q_dim = std::max(max_q_dim, cfg_.n_heads * l_hd);
+        max_kv_dim = std::max(max_kv_dim, l_nkv * l_hd);
+
+        layer_kv_elems[l] = static_cast<size_t>(cfg_.max_seq_len) * l_nkv * l_hd;
+        layer_kv_scale_elems[l] = static_cast<size_t>(cfg_.max_seq_len) * l_nkv;
+        layer_kv_bytes[l] = kv_q8_
+            ? (layer_kv_elems[l] * sizeof(int8_t) + layer_kv_scale_elems[l] * sizeof(half))
+            : (layer_kv_elems[l] * sizeof(half));
+        planned_kv_bytes += 2 * layer_kv_bytes[l];
+    }
     constexpr size_t kScratchReserveBytes = 128ULL * 1024ULL * 1024ULL;
 
     auto load_pinned_req = [&](const std::string& name, DeviceTensor& dst) -> bool {
@@ -553,38 +618,60 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const std::string bp = "blk." + std::to_string(l) + ".";
         LayerWeights& L = layers_[l];
+        L.is_swa = swa_arr[l];
+        L.n_kv_heads = (l < static_cast<int>(kv_heads_arr.size())) ? kv_heads_arr[l] : cfg_.n_kv_heads;
+        L.head_dim = (L.is_swa && cfg_.head_dim_swa > 0) ? cfg_.head_dim_swa : cfg_.head_dim;
+        L.rope_freq_base = (L.is_swa && cfg_.is_gemma4) ? cfg_.rope_freq_base_swa : cfg_.rope_freq_base;
 
+        // Note: attn_v.weight is optional for Gemma 4 global layers (K=V sharing)
         if (!load_req(bp + "attn_norm.weight", L.attn_norm) ||
             !load_req(bp + "attn_q.weight", L.wq) ||
             !load_req(bp + "attn_k.weight", L.wk) ||
-            !load_req(bp + "attn_v.weight", L.wv) ||
+            !load_opt(bp + "attn_v.weight", L.wv) ||
             !load_req(bp + "attn_output.weight", L.wo) ||
             !load_opt(bp + "attn_q.bias", L.bq) ||
             !load_opt(bp + "attn_k.bias", L.bk) ||
             !load_opt(bp + "attn_v.bias", L.bv) ||
             !load_opt(bp + "attn_q_norm.weight", L.q_norm) ||
             !load_opt(bp + "attn_k_norm.weight", L.k_norm) ||
-            !load_req(bp + "ffn_norm.weight", L.ffn_norm)) {
+            !load_opt(bp + "post_attention_norm.weight", L.post_attn_norm) ||
+            !load_req(bp + "ffn_norm.weight", L.ffn_norm) ||
+            !load_opt(bp + "post_ffw_norm.weight", L.post_ffw_norm) ||
+            !load_opt(bp + "post_ffw_norm_1.weight", L.post_ffw_norm_1) ||
+            !load_opt(bp + "pre_ffw_norm_2.weight", L.pre_ffw_norm_2) ||
+            !load_opt(bp + "post_ffw_norm_2.weight", L.post_ffw_norm_2) ||
+            !load_opt(bp + "layer_output_scale.weight", L.layer_output_scale)) {
             fclose(fp);
             free_all();
             return false;
         }
 
-        if (tmap.count(bp + "ffn_gate_exps.weight")) {
+        const bool has_fused_moe = tmap.count(bp + "ffn_gate_up_exps.weight") > 0;
+        const bool has_split_moe = tmap.count(bp + "ffn_gate_exps.weight") > 0;
+
+        if (has_fused_moe || has_split_moe) {
             L.is_moe = true;
+            L.has_fused_gate_up = has_fused_moe;
             if (!load_req(bp + "ffn_gate_inp.weight", L.moe_router) ||
+                !load_opt(bp + "ffn_gate_inp.scale", L.moe_router_scale) ||
+                !load_opt(bp + "ffn_down_exps.scale", L.moe_down_scale) ||
                 !load_opt(bp + "ffn_gate_inp_shexp.weight", L.shexp_gate_inp) ||
                 !load_opt(bp + "ffn_gate_shexp.weight", L.shexp_gate) ||
                 !load_opt(bp + "ffn_up_shexp.weight", L.shexp_up) ||
-                !load_opt(bp + "ffn_down_shexp.weight", L.shexp_down)) {
+                !load_opt(bp + "ffn_down_shexp.weight", L.shexp_down) ||
+                !load_opt(bp + "ffn_gate.weight", L.w_gate) ||
+                !load_opt(bp + "ffn_up.weight", L.w_up) ||
+                !load_opt(bp + "ffn_down.weight", L.w_down)) {
                 fclose(fp);
                 free_all();
                 return false;
             }
 
+            const std::string gate_name = has_fused_moe ? (bp + "ffn_gate_up_exps.weight")
+                                                        : (bp + "ffn_gate_exps.weight");
             const uint64_t exps_bytes =
-                tensor_bytes_of(bp + "ffn_gate_exps.weight") +
-                tensor_bytes_of(bp + "ffn_up_exps.weight") +
+                tensor_bytes_of(gate_name) +
+                (has_fused_moe ? 0 : tensor_bytes_of(bp + "ffn_up_exps.weight")) +
                 tensor_bytes_of(bp + "ffn_down_exps.weight");
             const uint64_t projected_vram =
                 total_weight_bytes_ + planned_kv_bytes + kScratchReserveBytes +
@@ -592,8 +679,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
 
             if (projected_vram <= vram_budget_bytes) {
                 L.experts_offloaded = false;
-                if (!load_req(bp + "ffn_gate_exps.weight", L.moe_gate_exps) ||
-                    !load_req(bp + "ffn_up_exps.weight", L.moe_up_exps) ||
+                if (!load_req(gate_name, L.moe_gate_exps) ||
+                    (!has_fused_moe && !load_req(bp + "ffn_up_exps.weight", L.moe_up_exps)) ||
                     !load_req(bp + "ffn_down_exps.weight", L.moe_down_exps)) {
                     fclose(fp);
                     free_all();
@@ -602,20 +689,24 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
             } else {
                 L.experts_offloaded = true;
                 ++offloaded_moe_layers_;
-                if (!load_pinned_req(bp + "ffn_gate_exps.weight", L.moe_gate_exps) ||
-                    !load_pinned_req(bp + "ffn_up_exps.weight", L.moe_up_exps) ||
+                if (!load_pinned_req(gate_name, L.moe_gate_exps) ||
+                    (!has_fused_moe && !load_pinned_req(bp + "ffn_up_exps.weight", L.moe_up_exps)) ||
                     !load_pinned_req(bp + "ffn_down_exps.weight", L.moe_down_exps)) {
                     fclose(fp);
                     free_all();
                     return false;
                 }
                 max_stage_gate_slice = std::max(max_stage_gate_slice, L.moe_gate_exps.slice_bytes);
-                max_stage_up_slice = std::max(max_stage_up_slice, L.moe_up_exps.slice_bytes);
+                if (!has_fused_moe) {
+                    max_stage_up_slice = std::max(max_stage_up_slice, L.moe_up_exps.slice_bytes);
+                }
                 max_stage_down_slice = std::max(max_stage_down_slice, L.moe_down_exps.slice_bytes);
             }
 
             if (cfg_.n_experts == 0) cfg_.n_experts = L.moe_gate_exps.slices;
-            if (cfg_.moe_ffn_dim == 0) cfg_.moe_ffn_dim = L.moe_gate_exps.rows;
+            if (cfg_.moe_ffn_dim == 0) {
+                cfg_.moe_ffn_dim = has_fused_moe ? (L.moe_gate_exps.rows / 2) : L.moe_gate_exps.rows;
+            }
             if (L.shexp_gate.data && cfg_.shexp_ffn_dim == 0) {
                 cfg_.shexp_ffn_dim = L.shexp_gate.rows;
             }
@@ -632,43 +723,42 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
     }
     fclose(fp);
 
-    // Allocate KV caches (FP16 or Phase 4 per-head INT8)
+    // Allocate KV caches (FP16 or Phase 4 per-head INT8, sized per-layer for Gemma 4)
     if (kv_q8_) {
         k_cache_q8_.resize(cfg_.n_layers, nullptr);
         v_cache_q8_.resize(cfg_.n_layers, nullptr);
         k_scale_q8_.resize(cfg_.n_layers, nullptr);
         v_scale_q8_.resize(cfg_.n_layers, nullptr);
         for (int l = 0; l < cfg_.n_layers; ++l) {
-            CUDA_CHECK(cudaMalloc(&k_cache_q8_[l], kv_elems_per_layer * sizeof(int8_t)));
-            CUDA_CHECK(cudaMalloc(&v_cache_q8_[l], kv_elems_per_layer * sizeof(int8_t)));
-            CUDA_CHECK(cudaMalloc(&k_scale_q8_[l], kv_scale_elems_per_layer * sizeof(half)));
-            CUDA_CHECK(cudaMalloc(&v_scale_q8_[l], kv_scale_elems_per_layer * sizeof(half)));
-            total_kv_bytes_ += 2 * kv_bytes_per_layer;
+            CUDA_CHECK(cudaMalloc(&k_cache_q8_[l], layer_kv_elems[l] * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&v_cache_q8_[l], layer_kv_elems[l] * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&k_scale_q8_[l], layer_kv_scale_elems[l] * sizeof(half)));
+            CUDA_CHECK(cudaMalloc(&v_scale_q8_[l], layer_kv_scale_elems[l] * sizeof(half)));
+            total_kv_bytes_ += 2 * layer_kv_bytes[l];
         }
     } else {
         k_cache_.resize(cfg_.n_layers, nullptr);
         v_cache_.resize(cfg_.n_layers, nullptr);
         for (int l = 0; l < cfg_.n_layers; ++l) {
-            CUDA_CHECK(cudaMalloc(&k_cache_[l], kv_bytes_per_layer));
-            CUDA_CHECK(cudaMalloc(&v_cache_[l], kv_bytes_per_layer));
-            total_kv_bytes_ += 2 * kv_bytes_per_layer;
+            CUDA_CHECK(cudaMalloc(&k_cache_[l], layer_kv_bytes[l]));
+            CUDA_CHECK(cudaMalloc(&v_cache_[l], layer_kv_bytes[l]));
+            total_kv_bytes_ += 2 * layer_kv_bytes[l];
         }
     }
 
     // Allocate device scratch buffers
-    const int q_dim = cfg_.n_heads * cfg_.head_dim;
-    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
     const int dense_ffn = std::max(cfg_.ffn_dim, cfg_.shexp_ffn_dim);
     const int moe_total_ffn = cfg_.n_experts_used * cfg_.moe_ffn_dim;
-    const int max_k = std::max({cfg_.hidden_dim, dense_ffn, q_dim, moe_total_ffn});
+    const int max_k = std::max({cfg_.hidden_dim, dense_ffn, max_q_dim, moe_total_ffn});
 
     CUDA_CHECK(cudaMalloc(&d_x_, cfg_.hidden_dim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_xb_, cfg_.hidden_dim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_xb2_, cfg_.hidden_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_q_, q_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_k_, kv_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_v_, kv_dim * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_att_, q_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xb3_, cfg_.hidden_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_q_, max_q_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_k_, max_kv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_v_, max_kv_dim * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_att_, max_q_dim * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_gate_, std::max(1, dense_ffn) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_up_, std::max(1, dense_ffn) * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_ffn_act_, std::max(1, dense_ffn) * sizeof(float)));
@@ -682,7 +772,8 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
         CUDA_CHECK(cudaMalloc(&d_router_logits_, cfg_.n_experts * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_expert_ids_, cfg_.n_experts_used * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_expert_weights_, cfg_.n_experts_used * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_moe_gate_, moe_total_ffn * sizeof(float)));
+        // 2x size on d_moe_gate_ to accommodate fused gate_up_exps [top_k, 2 * moe_ffn_dim]
+        CUDA_CHECK(cudaMalloc(&d_moe_gate_, 2 * moe_total_ffn * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_moe_up_, moe_total_ffn * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_moe_act_, moe_total_ffn * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_moe_down_,
@@ -694,7 +785,6 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
             cache_down_stride_ = max_stage_down_slice;
             const size_t slot_bytes = cache_gate_stride_ + cache_up_stride_ + cache_down_stride_;
 
-            // Use all remaining VRAM budget (including lru_reserve_bytes) for the LRU Expert Cache
             const size_t used_so_far = total_weight_bytes_ + total_kv_bytes_ + kScratchReserveBytes;
             size_t avail_for_cache = (vram_budget_bytes > used_so_far) ? (vram_budget_bytes - used_so_far) : 0;
             int n_slots = (slot_bytes > 0) ? static_cast<int>(avail_for_cache / slot_bytes) : cfg_.n_experts_used;
@@ -704,7 +794,9 @@ bool TransformerModel::load(const std::string& gguf_path, int max_seq_len, std::
             cache_slots_ = n_slots;
 
             CUDA_CHECK(cudaMalloc(&d_stage_gate_, cache_gate_stride_ * cache_slots_));
-            CUDA_CHECK(cudaMalloc(&d_stage_up_, cache_up_stride_ * cache_slots_));
+            if (cache_up_stride_ > 0) {
+                CUDA_CHECK(cudaMalloc(&d_stage_up_, cache_up_stride_ * cache_slots_));
+            }
             CUDA_CHECK(cudaMalloc(&d_stage_down_, cache_down_stride_ * cache_slots_));
             total_cache_bytes_ = slot_bytes * static_cast<size_t>(cache_slots_);
 
@@ -729,27 +821,37 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
 
     const int H = cfg_.hidden_dim;
     const int F = cfg_.ffn_dim;
-    const int q_dim = cfg_.n_heads * cfg_.head_dim;
-    const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
 
-    // 1. Token embedding lookup
+    // 1. Token embedding lookup (+ Gemma 4 sqrt(H) scaling)
     if (!launch_embed_lookup(token_embd_.data, token_embd_.type, token_id, H, d_x_, stream_)) {
         fprintf(stderr, "Unsupported embedding type: %u\n", token_embd_.type);
         std::exit(1);
+    }
+    if (cfg_.embed_scale != 1.0f) {
+        launch_scale_f32(d_x_, cfg_.embed_scale, H, stream_);
     }
 
     // 2. Transformer blocks
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const LayerWeights& L = layers_[l];
+        const int l_hd = L.head_dim;
+        const int l_nkv = L.n_kv_heads;
+        const int q_dim = cfg_.n_heads * l_hd;
+        const int kv_dim = l_nkv * l_hd;
 
         // Attention RMSNorm
         launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.attn_norm.data),
                            d_xb_, H, cfg_.rms_eps, stream_);
 
-        // Q, K, V projections
+        // Q, K, V projections (Gemma 4 global layers share K=V before K-norm/RoPE)
         launch_gemv_dispatch(L.wq.data, L.wq.type, d_xb_, d_x_q8_, d_q_, q_dim, H, stream_);
         launch_gemv_dispatch(L.wk.data, L.wk.type, d_xb_, d_x_q8_, d_k_, kv_dim, H, stream_);
-        launch_gemv_dispatch(L.wv.data, L.wv.type, d_xb_, d_x_q8_, d_v_, kv_dim, H, stream_);
+        if (L.wv.data) {
+            launch_gemv_dispatch(L.wv.data, L.wv.type, d_xb_, d_x_q8_, d_v_, kv_dim, H, stream_);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(d_v_, d_k_, kv_dim * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream_));
+        }
 
         // Optional QKV biases (Qwen2/2.5)
         if (L.bq.data) launch_add_f32(d_q_, static_cast<const float*>(L.bq.data), q_dim, stream_);
@@ -758,55 +860,206 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
 
         // Optional QK-Norm (auto-detects per-head [head_dim] vs full-vector [q_dim/kv_dim])
         if (L.q_norm.data) {
-            if (L.q_norm.rows == cfg_.head_dim) {
+            if (L.q_norm.rows == l_hd) {
                 launch_rmsnorm_heads_f32(d_q_, static_cast<const float*>(L.q_norm.data),
-                                         cfg_.n_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+                                         cfg_.n_heads, l_hd, cfg_.rms_eps, stream_);
             } else {
                 launch_rmsnorm_f32(d_q_, static_cast<const float*>(L.q_norm.data),
                                    d_q_, q_dim, cfg_.rms_eps, stream_);
             }
         }
         if (L.k_norm.data) {
-            if (L.k_norm.rows == cfg_.head_dim) {
+            if (L.k_norm.rows == l_hd) {
                 launch_rmsnorm_heads_f32(d_k_, static_cast<const float*>(L.k_norm.data),
-                                         cfg_.n_kv_heads, cfg_.head_dim, cfg_.rms_eps, stream_);
+                                         l_nkv, l_hd, cfg_.rms_eps, stream_);
             } else {
                 launch_rmsnorm_f32(d_k_, static_cast<const float*>(L.k_norm.data),
                                    d_k_, kv_dim, cfg_.rms_eps, stream_);
             }
         }
-
-        // RoPE in-place on Q and K (NeoX half-split vs standard interleaved)
-        if (cfg_.rope_neox) {
-            launch_rope_neox_f32(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
-                                 cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
-        } else {
-            launch_rope_norm_f32(d_q_, d_k_, cfg_.n_heads, cfg_.n_kv_heads,
-                                 cfg_.head_dim, pos, cfg_.rope_freq_base, stream_);
+        // Gemma 4 applies weightless per-head RMSNorm to V
+        if (cfg_.is_gemma4) {
+            launch_rmsnorm_noweight_heads_f32(d_v_, l_nkv, l_hd, cfg_.rms_eps, stream_);
         }
 
-        // Append K, V to KV cache + GQA decode over [0 .. pos]
+        // RoPE in-place on Q and K
+        if (cfg_.is_gemma4 && !L.is_swa && rope_freqs_.data != nullptr) {
+            launch_rope_neox_freqs_f32(d_q_, d_k_, cfg_.n_heads, l_nkv, l_hd, pos,
+                                       L.rope_freq_base,
+                                       static_cast<const float*>(rope_freqs_.data), stream_);
+        } else if (cfg_.rope_neox) {
+            launch_rope_neox_f32(d_q_, d_k_, cfg_.n_heads, l_nkv,
+                                 l_hd, pos, L.rope_freq_base, stream_);
+        } else {
+            launch_rope_norm_f32(d_q_, d_k_, cfg_.n_heads, l_nkv,
+                                 l_hd, pos, L.rope_freq_base, stream_);
+        }
+
+        // Append K, V to KV cache + GQA decode (supports SWA sliding window & head_dim 64..512)
+        const int start_t = (L.is_swa && cfg_.sliding_window > 0)
+            ? std::max(0, (pos + 1) - cfg_.sliding_window)
+            : 0;
         if (kv_q8_) {
             launch_kv_cache_write_q8(d_k_, d_v_, k_cache_q8_[l], k_scale_q8_[l],
                                      v_cache_q8_[l], v_scale_q8_[l],
-                                     cfg_.n_kv_heads, cfg_.head_dim, pos, stream_);
-            launch_gqa_decode_q8kv(d_q_, k_cache_q8_[l], k_scale_q8_[l],
-                                   v_cache_q8_[l], v_scale_q8_[l], d_att_,
-                                   cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
-                                   pos + 1, stream_);
+                                     l_nkv, l_hd, pos, stream_);
+            if (cfg_.is_gemma4 || l_hd > 128 || start_t > 0) {
+                launch_gqa_decode_q8kv_ex(d_q_, k_cache_q8_[l], k_scale_q8_[l],
+                                          v_cache_q8_[l], v_scale_q8_[l], d_att_,
+                                          cfg_.n_heads, l_nkv, l_hd,
+                                          start_t, pos + 1, cfg_.attn_scale, stream_);
+            } else {
+                launch_gqa_decode_q8kv(d_q_, k_cache_q8_[l], k_scale_q8_[l],
+                                       v_cache_q8_[l], v_scale_q8_[l], d_att_,
+                                       cfg_.n_heads, l_nkv, l_hd, pos + 1, stream_);
+            }
         } else {
             launch_kv_cache_write_f16(d_k_, d_v_, k_cache_[l], v_cache_[l],
-                                      cfg_.n_kv_heads, cfg_.head_dim, pos, stream_);
-            launch_gqa_decode_f16kv(d_q_, k_cache_[l], v_cache_[l], d_att_,
-                                    cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim,
-                                    pos + 1, stream_);
+                                      l_nkv, l_hd, pos, stream_);
+            if (cfg_.is_gemma4 || l_hd > 128 || start_t > 0) {
+                launch_gqa_decode_f16kv_ex(d_q_, k_cache_[l], v_cache_[l], d_att_,
+                                           cfg_.n_heads, l_nkv, l_hd,
+                                           start_t, pos + 1, cfg_.attn_scale, stream_);
+            } else {
+                launch_gqa_decode_f16kv(d_q_, k_cache_[l], v_cache_[l], d_att_,
+                                        cfg_.n_heads, l_nkv, l_hd, pos + 1, stream_);
+            }
         }
 
-        // Output projection + residual
+        // Output projection + optional post-attention norm + residual
         launch_gemv_dispatch(L.wo.data, L.wo.type, d_att_, d_x_q8_, d_xb2_, H, q_dim, stream_);
+        if (L.post_attn_norm.data) {
+            launch_rmsnorm_f32(d_xb2_, static_cast<const float*>(L.post_attn_norm.data),
+                               d_xb2_, H, cfg_.rms_eps, stream_);
+        }
         launch_add_f32(d_x_, d_xb2_, H, stream_);
 
-        // FFN RMSNorm
+        if (cfg_.is_gemma4 && L.is_moe) {
+            // === Gemma 4 Parallel Dense Shared MLP + MoE FFN ===
+            // Branch 1: Dense MLP -> d_xb3_
+            launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.ffn_norm.data),
+                               d_xb_, H, cfg_.rms_eps, stream_);
+            launch_gemv_dispatch(L.w_gate.data, L.w_gate.type, d_xb_, d_x_q8_, d_gate_, F, H, stream_);
+            launch_gemv_dispatch(L.w_up.data, L.w_up.type, d_xb_, d_x_q8_, d_up_, F, H, stream_);
+            launch_geglu_f32(d_gate_, d_up_, d_ffn_act_, F, stream_);
+            launch_gemv_dispatch(L.w_down.data, L.w_down.type, d_ffn_act_, d_x_q8_, d_xb3_, H, F, stream_);
+            if (L.post_ffw_norm_1.data) {
+                launch_rmsnorm_f32(d_xb3_, static_cast<const float*>(L.post_ffw_norm_1.data),
+                                   d_xb3_, H, cfg_.rms_eps, stream_);
+            }
+
+            // Branch 2: Custom Gemma 4 Router (on attn_out = d_x_) + MoE Experts -> d_xb2_
+            const int E = cfg_.n_experts;
+            const int K_used = cfg_.n_experts_used;
+            const int M_ffn = cfg_.moe_ffn_dim;
+
+            launch_rmsnorm_scaled_f32(d_x_, static_cast<const float*>(L.moe_router_scale.data),
+                                      1.0f / std::sqrt(static_cast<float>(H)),
+                                      d_xb_, H, cfg_.rms_eps, stream_);
+            launch_gemv_dispatch(L.moe_router.data, L.moe_router.type,
+                                 d_xb_, d_x_q8_, d_router_logits_, E, H, stream_);
+            launch_moe_router_topk_scaled_f32(
+                d_router_logits_, E, K_used, true,
+                static_cast<const float*>(L.moe_down_scale.data),
+                d_expert_ids_, d_expert_weights_, stream_);
+
+            // Pre-MoE norm on attn_out
+            launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.pre_ffw_norm_2.data),
+                               d_xb_, H, cfg_.rms_eps, stream_);
+
+            if (!L.experts_offloaded) {
+                launch_moe_gemv_dispatch(L.moe_gate_exps.data, L.moe_gate_exps.type,
+                                         L.moe_gate_exps.slice_bytes, d_expert_ids_, K_used,
+                                         d_xb_, 0, d_x_q8_, d_moe_gate_, 2 * M_ffn, H, stream_);
+                launch_geglu_packed_f32(d_moe_gate_, d_moe_act_, K_used, M_ffn, stream_);
+                launch_moe_gemv_dispatch(L.moe_down_exps.data, L.moe_down_exps.type,
+                                         L.moe_down_exps.slice_bytes, d_expert_ids_, K_used,
+                                         d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(h_expert_ids_, d_expert_ids_,
+                                           K_used * sizeof(int), cudaMemcpyDeviceToHost, stream_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+                const uint8_t* h_gate_base = static_cast<const uint8_t*>(L.moe_gate_exps.data);
+                const uint8_t* h_down_base = static_cast<const uint8_t*>(L.moe_down_exps.data);
+                uint8_t* d_sg = static_cast<uint8_t*>(d_stage_gate_);
+                uint8_t* d_sd = static_cast<uint8_t*>(d_stage_down_);
+
+                for (int k = 0; k < K_used; ++k) {
+                    const int e = h_expert_ids_[k];
+                    const int slot = expert_to_slot_[static_cast<size_t>(l) * E + e];
+                    if (slot >= 0) {
+                        cache_meta_[slot].last_used = ++cache_clock_;
+                        h_slot_ids_[k] = slot;
+                        ++cache_hits_;
+                    } else {
+                        h_slot_ids_[k] = -1;
+                    }
+                }
+                for (int k = 0; k < K_used; ++k) {
+                    if (h_slot_ids_[k] >= 0) continue;
+                    ++cache_misses_;
+                    const int e = h_expert_ids_[k];
+                    int victim = 0;
+                    uint64_t oldest = cache_meta_[0].last_used;
+                    for (int s = 1; s < cache_slots_; ++s) {
+                        if (cache_meta_[s].last_used < oldest) {
+                            oldest = cache_meta_[s].last_used;
+                            victim = s;
+                            if (oldest == 0) break;
+                        }
+                    }
+                    if (cache_meta_[victim].layer >= 0) {
+                        expert_to_slot_[static_cast<size_t>(cache_meta_[victim].layer) * E +
+                                        cache_meta_[victim].expert] = -1;
+                    }
+                    cache_meta_[victim].layer = l;
+                    cache_meta_[victim].expert = e;
+                    cache_meta_[victim].last_used = ++cache_clock_;
+                    expert_to_slot_[static_cast<size_t>(l) * E + e] = victim;
+                    h_slot_ids_[k] = victim;
+
+                    CUDA_CHECK(cudaMemcpyAsync(d_sg + static_cast<size_t>(victim) * cache_gate_stride_,
+                                               h_gate_base + static_cast<size_t>(e) * L.moe_gate_exps.slice_bytes,
+                                               L.moe_gate_exps.slice_bytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(d_sd + static_cast<size_t>(victim) * cache_down_stride_,
+                                               h_down_base + static_cast<size_t>(e) * L.moe_down_exps.slice_bytes,
+                                               L.moe_down_exps.slice_bytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_slot_ids_, h_slot_ids_,
+                                           K_used * sizeof(int), cudaMemcpyHostToDevice, stream_));
+                launch_moe_gemv_dispatch(d_stage_gate_, L.moe_gate_exps.type,
+                                         cache_gate_stride_, d_slot_ids_, K_used,
+                                         d_xb_, 0, d_x_q8_, d_moe_gate_, 2 * M_ffn, H, stream_);
+                launch_geglu_packed_f32(d_moe_gate_, d_moe_act_, K_used, M_ffn, stream_);
+                launch_moe_gemv_dispatch(d_stage_down_, L.moe_down_exps.type,
+                                         cache_down_stride_, d_slot_ids_, K_used,
+                                         d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
+            }
+
+            CUDA_CHECK(cudaMemsetAsync(d_xb2_, 0, H * sizeof(float), stream_));
+            launch_moe_weighted_accum_f32(d_xb2_, d_moe_down_, d_expert_weights_, K_used, H, stream_);
+            if (L.post_ffw_norm_2.data) {
+                launch_rmsnorm_f32(d_xb2_, static_cast<const float*>(L.post_ffw_norm_2.data),
+                                   d_xb2_, H, cfg_.rms_eps, stream_);
+            }
+
+            // Combine parallel MLP + MoE -> post_ffw_norm -> residual -> layer_output_scale
+            launch_add_f32(d_xb2_, d_xb3_, H, stream_);
+            if (L.post_ffw_norm.data) {
+                launch_rmsnorm_f32(d_xb2_, static_cast<const float*>(L.post_ffw_norm.data),
+                                   d_xb2_, H, cfg_.rms_eps, stream_);
+            }
+            launch_add_f32(d_x_, d_xb2_, H, stream_);
+            if (L.layer_output_scale.data) {
+                launch_scale_dev_f32(d_x_, static_cast<const float*>(L.layer_output_scale.data), H, stream_);
+            }
+            continue;
+        }
+
+        // Standard FFN RMSNorm (Qwen2/3, OLMoE, Mixtral, Llama)
         launch_rmsnorm_f32(d_x_, static_cast<const float*>(L.ffn_norm.data),
                            d_xb_, H, cfg_.rms_eps, stream_);
 
@@ -823,7 +1076,6 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
 
             // 2. All top_k active experts in single 2D-grid launches
             if (!L.experts_offloaded) {
-                // Zero-sync GPU-resident path
                 launch_moe_gemv_dispatch(L.moe_gate_exps.data, L.moe_gate_exps.type,
                                          L.moe_gate_exps.slice_bytes, d_expert_ids_, K_used,
                                          d_xb_, 0, d_x_q8_, d_moe_gate_, M_ffn, H, stream_);
@@ -835,7 +1087,6 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                                          L.moe_down_exps.slice_bytes, d_expert_ids_, K_used,
                                          d_moe_act_, M_ffn, d_x_q8_, d_moe_down_, H, M_ffn, stream_);
             } else {
-                // Global GPU VRAM LRU Expert Cache + on-demand PCIe DMA only on cache misses
                 CUDA_CHECK(cudaMemcpyAsync(h_expert_ids_, d_expert_ids_,
                                            K_used * sizeof(int), cudaMemcpyDeviceToHost, stream_));
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -847,7 +1098,6 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                 uint8_t* d_su = static_cast<uint8_t*>(d_stage_up_);
                 uint8_t* d_sd = static_cast<uint8_t*>(d_stage_down_);
 
-                // Pass 1: pin all cache hits for this layer so Pass 2 never evicts them
                 for (int k = 0; k < K_used; ++k) {
                     const int e = h_expert_ids_[k];
                     const int slot = expert_to_slot_[static_cast<size_t>(l) * E + e];
@@ -859,30 +1109,23 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                         h_slot_ids_[k] = -1;
                     }
                 }
-
-                // Pass 2: evict LRU slot and DMA from Pinned Host RAM only for cache misses
                 for (int k = 0; k < K_used; ++k) {
                     if (h_slot_ids_[k] >= 0) continue;
                     ++cache_misses_;
                     const int e = h_expert_ids_[k];
-
                     int victim = 0;
                     uint64_t oldest = cache_meta_[0].last_used;
                     for (int s = 1; s < cache_slots_; ++s) {
                         if (cache_meta_[s].last_used < oldest) {
                             oldest = cache_meta_[s].last_used;
                             victim = s;
-                            if (oldest == 0) break;  // empty slot
+                            if (oldest == 0) break;
                         }
                     }
-
                     if (cache_meta_[victim].layer >= 0) {
-                        const size_t old_key =
-                            static_cast<size_t>(cache_meta_[victim].layer) * E +
-                            cache_meta_[victim].expert;
-                        expert_to_slot_[old_key] = -1;
+                        expert_to_slot_[static_cast<size_t>(cache_meta_[victim].layer) * E +
+                                        cache_meta_[victim].expert] = -1;
                     }
-
                     cache_meta_[victim].layer = l;
                     cache_meta_[victim].expert = e;
                     cache_meta_[victim].last_used = ++cache_clock_;
@@ -902,10 +1145,8 @@ void TransformerModel::forward(int token_id, int pos, bool compute_logits) {
                                                L.moe_down_exps.slice_bytes,
                                                cudaMemcpyHostToDevice, stream_));
                 }
-
                 CUDA_CHECK(cudaMemcpyAsync(d_slot_ids_, h_slot_ids_,
                                            K_used * sizeof(int), cudaMemcpyHostToDevice, stream_));
-
                 launch_moe_gemv_dispatch(d_stage_gate_, L.moe_gate_exps.type,
                                          cache_gate_stride_, d_slot_ids_, K_used,
                                          d_xb_, 0, d_x_q8_, d_moe_gate_, M_ffn, H, stream_);
@@ -1084,7 +1325,7 @@ void TransformerModel::forward_graph_body_dev() {
 }
 
 int TransformerModel::forward_argmax(int token_id, int pos) {
-    if (use_cuda_graph_ && offloaded_moe_layers_ == 0) {
+    if (use_cuda_graph_ && offloaded_moe_layers_ == 0 && !cfg_.is_gemma4) {
         h_step_params_[0] = token_id;
         h_step_params_[1] = pos;
         CUDA_CHECK(cudaMemcpyAsync(d_step_params_, h_step_params_, 2 * sizeof(int),

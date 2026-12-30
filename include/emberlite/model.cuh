@@ -31,6 +31,15 @@ struct ModelConfig {
     int moe_ffn_dim = 0;
     int shexp_ffn_dim = 0;
     bool moe_norm_topk = false;
+
+    // Gemma 4 specialized architecture parameters
+    bool is_gemma4 = false;
+    int sliding_window = 0;
+    int head_dim_swa = 0;
+    float rope_freq_base_swa = 10000.0f;
+    float embed_scale = 1.0f;
+    float attn_scale = 0.0f;  // 0 = default 1/sqrt(head_dim), 1.0 for Gemma 4
+    bool use_geglu = false;
 };
 
 struct DeviceTensor {
@@ -66,10 +75,25 @@ struct LayerWeights {
     // MoE FFN weights (3D packed *_exps, used when is_moe)
     bool is_moe = false;
     bool experts_offloaded = false;  // true = *_exps live in Pinned Host RAM, DMA'd per top-k
-    DeviceTensor moe_router;     // ffn_gate_inp.weight [hidden_dim, n_experts]
-    DeviceTensor moe_gate_exps;  // ffn_gate_exps.weight [hidden_dim, moe_ffn_dim, n_experts]
-    DeviceTensor moe_up_exps;    // ffn_up_exps.weight [hidden_dim, moe_ffn_dim, n_experts]
-    DeviceTensor moe_down_exps;  // ffn_down_exps.weight [moe_ffn_dim, hidden_dim, n_experts]
+    bool has_fused_gate_up = false;  // Gemma 4 fused ffn_gate_up_exps.weight
+    DeviceTensor moe_router;         // ffn_gate_inp.weight [hidden_dim, n_experts]
+    DeviceTensor moe_router_scale;   // Gemma 4 ffn_gate_inp.scale [hidden_dim]
+    DeviceTensor moe_gate_exps;      // ffn_gate_exps.weight (or ffn_gate_up_exps.weight when fused)
+    DeviceTensor moe_up_exps;        // ffn_up_exps.weight (unused when fused)
+    DeviceTensor moe_down_exps;      // ffn_down_exps.weight [moe_ffn_dim, hidden_dim, n_experts]
+    DeviceTensor moe_down_scale;     // Gemma 4 ffn_down_exps.scale [n_experts]
+
+    // Per-layer attention geometry & Gemma 4 extra norms/scales
+    bool is_swa = false;
+    int n_kv_heads = 0;
+    int head_dim = 0;
+    float rope_freq_base = 10000.0f;
+    DeviceTensor post_attn_norm;      // post_attention_norm.weight
+    DeviceTensor post_ffw_norm;       // post_ffw_norm.weight
+    DeviceTensor post_ffw_norm_1;     // post_ffw_norm_1.weight (parallel dense MLP)
+    DeviceTensor pre_ffw_norm_2;      // pre_ffw_norm_2.weight (parallel MoE)
+    DeviceTensor post_ffw_norm_2;     // post_ffw_norm_2.weight (parallel MoE)
+    DeviceTensor layer_output_scale;  // layer_output_scale.weight [1]
 
     // Optional Shared Expert (Qwen2-MoE / DeepSeek-MoE)
     DeviceTensor shexp_gate_inp;
@@ -140,6 +164,7 @@ private:
     DeviceTensor token_embd_;
     DeviceTensor output_norm_;
     DeviceTensor output_weight_;
+    DeviceTensor rope_freqs_;  // optional Gemma 4 global proportional RoPE freqs
     std::vector<LayerWeights> layers_;
 
     std::vector<half*> k_cache_;
@@ -156,6 +181,7 @@ private:
     float* d_x_ = nullptr;
     float* d_xb_ = nullptr;
     float* d_xb2_ = nullptr;
+    float* d_xb3_ = nullptr;
     float* d_q_ = nullptr;
     float* d_k_ = nullptr;
     float* d_v_ = nullptr;

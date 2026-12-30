@@ -149,6 +149,42 @@ void launch_add_bias_batch_f32(float* dst, const float* bias, int B, int dim,
 void launch_argmax_f32_batch(const float* logits, int B, int vocab_size, int* out_ids,
                              cudaStream_t stream = nullptr);
 
+// Gemma 4 specialized ops:
+//   - In-place scalar scale (host float or 1-element device float*)
+//   - Weightless per-head RMSNorm (Vcur) & scaled RMSNorm (Gemma 4 router input)
+//   - GeGLU (gelu_tanh(gate) * up) + packed [top_k, 2*M] GeGLU for fused gate_up_exps
+//   - NeoX RoPE with explicit per-frequency divisors (proportional RoPE)
+//   - GQA Decode supporting head_dim in {64, 128, 256, 512}, sliding window start_t, custom attn_scale
+//   - Router top-k with per-expert output scale (ffn_down_exps.scale)
+void launch_scale_f32(float* x, float scale, int n, cudaStream_t stream = nullptr);
+void launch_scale_dev_f32(float* x, const float* d_scale, int n, cudaStream_t stream = nullptr);
+void launch_rmsnorm_noweight_heads_f32(float* x, int n_heads, int head_dim, float eps = 1e-6f,
+                                       cudaStream_t stream = nullptr);
+void launch_rmsnorm_scaled_f32(const float* x, const float* weight, float scale, float* y,
+                               int dim, float eps = 1e-6f, cudaStream_t stream = nullptr);
+void launch_geglu_f32(const float* gate, const float* up, float* out, int n,
+                      cudaStream_t stream = nullptr);
+void launch_geglu_packed_f32(const float* gate_up, float* out, int top_k, int moe_ffn_dim,
+                             cudaStream_t stream = nullptr);
+void launch_rope_neox_freqs_f32(float* q, float* k,
+                                int n_heads, int n_kv_heads, int head_dim,
+                                int pos, float freq_base, const float* d_rope_freqs,
+                                cudaStream_t stream = nullptr);
+void launch_gqa_decode_f16kv_ex(const float* q, const half* k_cache, const half* v_cache,
+                                float* out, int n_heads, int n_kv_heads, int head_dim,
+                                int start_t, int seq_len, float attn_scale,
+                                cudaStream_t stream = nullptr);
+void launch_gqa_decode_q8kv_ex(const float* q,
+                               const int8_t* k_cache, const half* k_scale,
+                               const int8_t* v_cache, const half* v_scale,
+                               float* out, int n_heads, int n_kv_heads, int head_dim,
+                               int start_t, int seq_len, float attn_scale,
+                               cudaStream_t stream = nullptr);
+void launch_moe_router_topk_scaled_f32(const float* logits, int n_experts, int top_k,
+                                       bool norm_weights, const float* expert_scales,
+                                       int* out_ids, float* out_weights,
+                                       cudaStream_t stream = nullptr);
+
 // CPU reference implementations for numerical parity tests
 void rmsnorm_cpu_ref(const float* x, const float* weight, float* y,
                      int dim, float eps = 1e-6f);

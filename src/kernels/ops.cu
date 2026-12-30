@@ -1372,6 +1372,456 @@ void launch_argmax_f32_batch(const float* logits, int B, int vocab_size, int* ou
 }
 
 // =============================================================================
+// 10. Gemma 4 Specialized Kernels (GeGLU, SWA, head_dim 256/512, ProRoPE)
+// =============================================================================
+
+__global__ void scale_f32_kernel(float* __restrict__ x, float scale, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= scale;
+}
+
+void launch_scale_f32(float* x, float scale, int n, cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    scale_f32_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, scale, n);
+}
+
+__global__ void scale_dev_f32_kernel(float* __restrict__ x, const float* __restrict__ d_scale, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= (*d_scale);
+}
+
+void launch_scale_dev_f32(float* x, const float* d_scale, int n, cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    scale_dev_f32_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(x, d_scale, n);
+}
+
+__global__ void rmsnorm_noweight_heads_f32_kernel(float* __restrict__ x, int head_dim, float eps) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    float* xh = x + static_cast<size_t>(h) * head_dim;
+
+    float sum_sq = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        const float v = xh[d];
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    const float total = block_reduce_sum(sum_sq);
+    __shared__ float inv_rms;
+    if (tid == 0) inv_rms = rsqrtf(total / static_cast<float>(head_dim) + eps);
+    __syncthreads();
+    const float s = inv_rms;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        xh[d] *= s;
+    }
+}
+
+void launch_rmsnorm_noweight_heads_f32(float* x, int n_heads, int head_dim, float eps,
+                                       cudaStream_t stream) {
+    const int threads = (head_dim <= 128) ? 128 : 256;
+    rmsnorm_noweight_heads_f32_kernel<<<n_heads, threads, 0, stream>>>(x, head_dim, eps);
+}
+
+__global__ void rmsnorm_scaled_f32_kernel(const float* __restrict__ x,
+                                          const float* __restrict__ w,
+                                          float extra_scale,
+                                          float* __restrict__ y,
+                                          int dim, float eps) {
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float v = x[i];
+        ss = fmaf(v, v, ss);
+    }
+    const float total_ss = block_reduce_sum(ss);
+    __shared__ float inv_rms;
+    if (threadIdx.x == 0) {
+        inv_rms = rsqrtf(total_ss / static_cast<float>(dim) + eps) * extra_scale;
+    }
+    __syncthreads();
+    const float s = inv_rms;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        y[i] = x[i] * s * w[i];
+    }
+}
+
+void launch_rmsnorm_scaled_f32(const float* x, const float* weight, float scale, float* y,
+                               int dim, float eps, cudaStream_t stream) {
+    rmsnorm_scaled_f32_kernel<<<1, 256, 0, stream>>>(x, weight, scale, y, dim, eps);
+}
+
+__device__ __forceinline__ float gelu_tanh_f32(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    const float inner = kSqrt2OverPi * (x + kCoeff * x * x * x);
+    return 0.5f * x * (1.0f + tanhf(inner));
+}
+
+__global__ void geglu_f32_kernel(const float* __restrict__ gate,
+                                 const float* __restrict__ up,
+                                 float* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = gelu_tanh_f32(gate[i]) * up[i];
+}
+
+void launch_geglu_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream) {
+    constexpr int kThreads = 256;
+    geglu_f32_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(gate, up, out, n);
+}
+
+__global__ void geglu_packed_f32_kernel(const float* __restrict__ gate_up,
+                                        float* __restrict__ out,
+                                        int top_k, int moe_ffn_dim) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = top_k * moe_ffn_dim;
+    if (idx >= total) return;
+    const int slot = idx / moe_ffn_dim;
+    const int j = idx % moe_ffn_dim;
+    const float* base = gate_up + static_cast<size_t>(slot) * (2 * moe_ffn_dim);
+    out[idx] = gelu_tanh_f32(base[j]) * base[moe_ffn_dim + j];
+}
+
+void launch_geglu_packed_f32(const float* gate_up, float* out, int top_k, int moe_ffn_dim,
+                             cudaStream_t stream) {
+    const int total = top_k * moe_ffn_dim;
+    constexpr int kThreads = 256;
+    geglu_packed_f32_kernel<<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        gate_up, out, top_k, moe_ffn_dim);
+}
+
+__global__ void rope_neox_freqs_f32_kernel(float* __restrict__ q,
+                                           float* __restrict__ k,
+                                           int n_heads, int n_kv_heads,
+                                           int head_dim, int pos, float freq_base,
+                                           const float* __restrict__ d_rope_freqs) {
+    const int head = blockIdx.x;
+    const int half_dim = head_dim >> 1;
+    const int i = threadIdx.x;
+    if (i >= half_dim) return;
+
+    double inv_freq = pow(static_cast<double>(freq_base),
+                          -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
+    if (d_rope_freqs != nullptr) {
+        const double factor = static_cast<double>(d_rope_freqs[i]);
+        inv_freq = (factor > 0.0) ? (inv_freq / factor) : 0.0;
+    }
+    const double angle = static_cast<double>(pos) * inv_freq;
+    double sd, cd;
+    sincos(angle, &sd, &cd);
+    const float s = static_cast<float>(sd);
+    const float c = static_cast<float>(cd);
+
+    if (head < n_heads) {
+        float* qh = q + static_cast<size_t>(head) * head_dim;
+        const float q0 = qh[i];
+        const float q1 = qh[i + half_dim];
+        qh[i] = q0 * c - q1 * s;
+        qh[i + half_dim] = q0 * s + q1 * c;
+    } else {
+        const int kv_h = head - n_heads;
+        if (kv_h < n_kv_heads) {
+            float* kh = k + static_cast<size_t>(kv_h) * head_dim;
+            const float k0 = kh[i];
+            const float k1 = kh[i + half_dim];
+            kh[i] = k0 * c - k1 * s;
+            kh[i + half_dim] = k0 * s + k1 * c;
+        }
+    }
+}
+
+void launch_rope_neox_freqs_f32(float* q, float* k,
+                                int n_heads, int n_kv_heads, int head_dim,
+                                int pos, float freq_base, const float* d_rope_freqs,
+                                cudaStream_t stream) {
+    const int total_heads = n_heads + n_kv_heads;
+    const int half_dim = head_dim >> 1;
+    const int threads = ((half_dim + 31) / 32) * 32;
+    rope_neox_freqs_f32_kernel<<<total_heads, threads, 0, stream>>>(
+        q, k, n_heads, n_kv_heads, head_dim, pos, freq_base, d_rope_freqs);
+}
+
+template <int kHeadDim, int kWarps>
+__global__ void gqa_decode_f16kv_ex_kernel(const float* __restrict__ q,
+                                           const half* __restrict__ k_cache,
+                                           const half* __restrict__ v_cache,
+                                           float* __restrict__ out,
+                                           int n_heads, int n_kv_heads,
+                                           int start_t, int seq_len, float scale) {
+    const int q_head = blockIdx.x;
+    const int kv_group = n_heads / n_kv_heads;
+    const int kv_head = q_head / kv_group;
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    constexpr int kElemsPerLane = kHeadDim / 32;
+
+    const float* qh = q + static_cast<size_t>(q_head) * kHeadDim;
+    float q_reg[kElemsPerLane];
+#pragma unroll
+    for (int e = 0; e < kElemsPerLane; ++e) q_reg[e] = qh[lane + e * 32];
+
+    float m_local = -FLT_MAX;
+    float l_local = 0.0f;
+    float o_local[kElemsPerLane];
+#pragma unroll
+    for (int e = 0; e < kElemsPerLane; ++e) o_local[e] = 0.0f;
+
+    const size_t kv_stride = static_cast<size_t>(n_kv_heads) * kHeadDim;
+    const size_t kv_off = static_cast<size_t>(kv_head) * kHeadDim;
+
+    for (int t = start_t + wid; t < seq_len; t += kWarps) {
+        const half* kh = k_cache + static_cast<size_t>(t) * kv_stride + kv_off;
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < kElemsPerLane; ++e) {
+            dot = fmaf(q_reg[e], __half2float(kh[lane + e * 32]), dot);
+        }
+        dot = warp_sum(dot);
+        const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        const float m_new = fmaxf(m_local, score);
+        const float alpha = __expf(m_local - m_new);
+        const float p = __expf(score - m_new);
+        l_local = l_local * alpha + p;
+
+        const half* vh = v_cache + static_cast<size_t>(t) * kv_stride + kv_off;
+#pragma unroll
+        for (int e = 0; e < kElemsPerLane; ++e) {
+            o_local[e] = fmaf(p, __half2float(vh[lane + e * 32]), o_local[e] * alpha);
+        }
+        m_local = m_new;
+    }
+
+    __shared__ float sm_m[kWarps];
+    __shared__ float sm_l[kWarps];
+    __shared__ float sm_o[kWarps][kHeadDim];
+
+    if (lane == 0) {
+        sm_m[wid] = m_local;
+        sm_l[wid] = l_local;
+    }
+#pragma unroll
+    for (int e = 0; e < kElemsPerLane; ++e) {
+        sm_o[wid][lane + e * 32] = o_local[e];
+    }
+    __syncthreads();
+
+    for (int d = threadIdx.x; d < kHeadDim; d += blockDim.x) {
+        float m_global = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) m_global = fmaxf(m_global, sm_m[w]);
+        float l_global = 0.0f;
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (sm_l[w] > 0.0f) {
+                const float factor = __expf(sm_m[w] - m_global);
+                l_global += sm_l[w] * factor;
+                acc += sm_o[w][d] * factor;
+            }
+        }
+        out[static_cast<size_t>(q_head) * kHeadDim + d] =
+            (l_global > 0.0f) ? (acc / l_global) : 0.0f;
+    }
+}
+
+void launch_gqa_decode_f16kv_ex(const float* q, const half* k_cache, const half* v_cache,
+                                float* out, int n_heads, int n_kv_heads, int head_dim,
+                                int start_t, int seq_len, float attn_scale,
+                                cudaStream_t stream) {
+    const float scale = (attn_scale > 0.0f) ? attn_scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    constexpr int kWarps = 4;
+    if (head_dim == 64) {
+        gqa_decode_f16kv_ex_kernel<64, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, v_cache, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    } else if (head_dim == 128) {
+        gqa_decode_f16kv_ex_kernel<128, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, v_cache, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    } else if (head_dim == 256) {
+        gqa_decode_f16kv_ex_kernel<256, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, v_cache, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    } else if (head_dim == 512) {
+        gqa_decode_f16kv_ex_kernel<512, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, v_cache, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    }
+}
+
+template <int kHeadDim, int kWarps>
+__global__ void gqa_decode_q8kv_ex_kernel(const float* __restrict__ q,
+                                          const int8_t* __restrict__ k_cache,
+                                          const half* __restrict__ k_scale,
+                                          const int8_t* __restrict__ v_cache,
+                                          const half* __restrict__ v_scale,
+                                          float* __restrict__ out,
+                                          int n_heads, int n_kv_heads,
+                                          int start_t, int seq_len, float scale) {
+    const int q_head = blockIdx.x;
+    const int kv_group = n_heads / n_kv_heads;
+    const int kv_head = q_head / kv_group;
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    constexpr int kElemsPerLane = kHeadDim / 32;
+
+    const float* qh = q + static_cast<size_t>(q_head) * kHeadDim;
+    float q_reg[kElemsPerLane];
+#pragma unroll
+    for (int e = 0; e < kElemsPerLane; ++e) q_reg[e] = qh[lane + e * 32];
+
+    float m_local = -FLT_MAX;
+    float l_local = 0.0f;
+    float o_local[kElemsPerLane];
+#pragma unroll
+    for (int e = 0; e < kElemsPerLane; ++e) o_local[e] = 0.0f;
+
+    const size_t kv_stride = static_cast<size_t>(n_kv_heads) * kHeadDim;
+    const size_t kv_off = static_cast<size_t>(kv_head) * kHeadDim;
+
+    for (int t = start_t + wid; t < seq_len; t += kWarps) {
+        const size_t sc_idx = static_cast<size_t>(t) * n_kv_heads + kv_head;
+        const float ks = __half2float(k_scale[sc_idx]);
+        const int8_t* kh = k_cache + static_cast<size_t>(t) * kv_stride + kv_off;
+        float dot = 0.0f;
+#pragma unroll
+        for (int e = 0; e < kElemsPerLane; ++e) {
+            dot = fmaf(q_reg[e], static_cast<float>(kh[lane + e * 32]), dot);
+        }
+        dot = warp_sum(dot);
+        const float score = __shfl_sync(0xffffffffu, dot, 0) * ks * scale;
+
+        const float m_new = fmaxf(m_local, score);
+        const float alpha = __expf(m_local - m_new);
+        const float p = __expf(score - m_new);
+        l_local = l_local * alpha + p;
+
+        const float pv = p * __half2float(v_scale[sc_idx]);
+        const int8_t* vh = v_cache + static_cast<size_t>(t) * kv_stride + kv_off;
+#pragma unroll
+        for (int e = 0; e < kElemsPerLane; ++e) {
+            o_local[e] = fmaf(pv, static_cast<float>(vh[lane + e * 32]), o_local[e] * alpha);
+        }
+        m_local = m_new;
+    }
+
+    __shared__ float sm_m[kWarps];
+    __shared__ float sm_l[kWarps];
+    __shared__ float sm_o[kWarps][kHeadDim];
+
+    if (lane == 0) {
+        sm_m[wid] = m_local;
+        sm_l[wid] = l_local;
+    }
+#pragma unroll
+    for (int e = 0; e < kElemsPerLane; ++e) {
+        sm_o[wid][lane + e * 32] = o_local[e];
+    }
+    __syncthreads();
+
+    for (int d = threadIdx.x; d < kHeadDim; d += blockDim.x) {
+        float m_global = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) m_global = fmaxf(m_global, sm_m[w]);
+        float l_global = 0.0f;
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (sm_l[w] > 0.0f) {
+                const float factor = __expf(sm_m[w] - m_global);
+                l_global += sm_l[w] * factor;
+                acc += sm_o[w][d] * factor;
+            }
+        }
+        out[static_cast<size_t>(q_head) * kHeadDim + d] =
+            (l_global > 0.0f) ? (acc / l_global) : 0.0f;
+    }
+}
+
+void launch_gqa_decode_q8kv_ex(const float* q,
+                               const int8_t* k_cache, const half* k_scale,
+                               const int8_t* v_cache, const half* v_scale,
+                               float* out, int n_heads, int n_kv_heads, int head_dim,
+                               int start_t, int seq_len, float attn_scale,
+                               cudaStream_t stream) {
+    const float scale = (attn_scale > 0.0f) ? attn_scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    constexpr int kWarps = 4;
+    if (head_dim == 64) {
+        gqa_decode_q8kv_ex_kernel<64, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, k_scale, v_cache, v_scale, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    } else if (head_dim == 128) {
+        gqa_decode_q8kv_ex_kernel<128, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, k_scale, v_cache, v_scale, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    } else if (head_dim == 256) {
+        gqa_decode_q8kv_ex_kernel<256, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, k_scale, v_cache, v_scale, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    } else if (head_dim == 512) {
+        gqa_decode_q8kv_ex_kernel<512, kWarps><<<n_heads, kWarps * 32, 0, stream>>>(
+            q, k_cache, k_scale, v_cache, v_scale, out, n_heads, n_kv_heads, start_t, seq_len, scale);
+    }
+}
+
+__global__ void moe_router_topk_scaled_f32_kernel(const float* __restrict__ logits,
+                                                  int n_experts, int top_k,
+                                                  bool norm_weights,
+                                                  const float* __restrict__ expert_scales,
+                                                  int* __restrict__ out_ids,
+                                                  float* __restrict__ out_weights) {
+    __shared__ float probs[256];
+    const int lane = threadIdx.x;
+
+    float local_max = -FLT_MAX;
+    for (int e = lane; e < n_experts; e += 32) local_max = fmaxf(local_max, logits[e]);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+    }
+
+    float local_sum = 0.0f;
+    for (int e = lane; e < n_experts; e += 32) {
+        const float p = expf(logits[e] - local_max);
+        probs[e] = p;
+        local_sum += p;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+    }
+    const float inv_sum = 1.0f / local_sum;
+    for (int e = lane; e < n_experts; e += 32) probs[e] *= inv_sum;
+    __syncwarp();
+
+    if (lane == 0) {
+        float w_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int best_e = 0;
+            float best_p = -1.0f;
+            for (int e = 0; e < n_experts; ++e) {
+                if (probs[e] > best_p) {
+                    best_p = probs[e];
+                    best_e = e;
+                }
+            }
+            out_ids[k] = best_e;
+            out_weights[k] = best_p;
+            w_sum += best_p;
+            probs[best_e] = -1.0f;
+        }
+        if (norm_weights && w_sum > 0.0f) {
+            const float inv_w = 1.0f / w_sum;
+            for (int k = 0; k < top_k; ++k) out_weights[k] *= inv_w;
+        }
+        if (expert_scales != nullptr) {
+            for (int k = 0; k < top_k; ++k) {
+                out_weights[k] *= expert_scales[out_ids[k]];
+            }
+        }
+    }
+}
+
+void launch_moe_router_topk_scaled_f32(const float* logits, int n_experts, int top_k,
+                                       bool norm_weights, const float* expert_scales,
+                                       int* out_ids, float* out_weights,
+                                       cudaStream_t stream) {
+    moe_router_topk_scaled_f32_kernel<<<1, 32, 0, stream>>>(
+        logits, n_experts, top_k, norm_weights, expert_scales, out_ids, out_weights);
+}
+
+// =============================================================================
 // CPU Reference Implementations
 // =============================================================================
 
